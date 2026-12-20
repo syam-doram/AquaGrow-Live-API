@@ -363,7 +363,8 @@ router.get('/:id/purchases', requirePermission('cultures:manage'), async (req: a
     const endDate = culture.endDate || new Date();
 
     const invoices = await Invoice.find({
-      status: { $nin: ['cancelled', 'draft', 'void', 'rejected'] },
+      // Include legacy statuses that predate the current schema enum.
+      status: { $nin: ['cancelled', 'draft', 'void', 'rejected'] as any },
       $or: [
         { cultureId: culture._id },
         {

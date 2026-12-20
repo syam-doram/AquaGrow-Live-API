@@ -589,7 +589,8 @@ export const heartbeat = async (req: Request, res: Response): Promise<void> => {
     // ── Always stamp master lastSeen ────────────────────────────────────────
     const ops: Promise<any>[] = [
       EspDevice.findByIdAndUpdate(device._id, { lastSeen: now, heartbeatAt: now }),
-      EspHeartbeat.create({ deviceId: String(device._id), pondId: resolvedPondId, mac: device.mac, at: now }),
+      // A not-yet-assigned device has no valid pondId for the required heartbeat log field.
+      ...(resolvedPondId ? [EspHeartbeat.create({ deviceId: String(device._id), pondId: resolvedPondId, mac: device.mac, at: now })] : []),
     ];
 
     // ── Slave heartbeat forwarded by Master ─────────────────────────────────

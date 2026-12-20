@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
-import admin from 'firebase-admin';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import { User as UserMongo, AdminUser as AdminUserMongo, Subscription as SubscriptionMongo, RefreshToken } from '../db.js';
 import { AdminUser as StaffUserMongo } from '../models/adminUser.js';
 import { signAccess, signRefresh, saveRefreshToken, verifyRefreshToken } from '../utils/auth.js';
@@ -187,7 +187,7 @@ export const login = async (req: any, res: any) => {
         error: `This account is registered as a ${userRole}. Please switch to the ${userRole} portal and try again.`
       });
 
-    const sub = await SubscriptionMongo.findOne({ userId: user._id });
+    const sub = await SubscriptionMongo.findOne({ userId: String(user._id) });
     const id = user._id.toString();
     const access  = signAccess({ id, role: userRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
     const refresh = signRefresh({ id, col: 'user' });
@@ -291,7 +291,7 @@ export const loginWithOtp = async (req: any, res: any) => {
     if (!user)
       return res.status(404).json({ error: `No ${targetRole} account found for this number. Please register first.` });
 
-    const sub = await SubscriptionMongo.findOne({ userId: user._id });
+    const sub = await SubscriptionMongo.findOne({ userId: String(user._id) });
     const id = user._id.toString();
     const access = signAccess({ id, role: user.role, col: 'user', subscriptionStatus: user.subscriptionStatus });
     const refresh = signRefresh({ id, col: 'user' });
@@ -319,9 +319,9 @@ export const resetPassword = async (req: any, res: any) => {
 
     const targetRole = role || 'farmer';
 
-    let decoded: admin.auth.DecodedIdToken;
+    let decoded: DecodedIdToken;
     try {
-      decoded = await admin.auth().verifyIdToken(fbToken);
+      decoded = await getAuth().verifyIdToken(fbToken);
     } catch (firebaseErr: any) {
       console.error('[Reset Password] Token verification failed:', firebaseErr.message);
       return res.status(401).json({ error: 'Invalid or expired session. Please verify OTP again.' });
@@ -388,9 +388,9 @@ export const firebaseLogin = async (req: any, res: any) => {
     const targetRole = role || 'farmer';
 
     // Strictly verify the token with Firebase Admin SDK (no static bypass)
-    let decoded: admin.auth.DecodedIdToken;
+    let decoded: DecodedIdToken;
     try {
-      decoded = await admin.auth().verifyIdToken(firebaseToken);
+      decoded = await getAuth().verifyIdToken(firebaseToken);
     } catch (firebaseErr: any) {
       console.error('[Firebase OTP] Token verification failed:', firebaseErr.message);
       return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
@@ -417,7 +417,7 @@ export const firebaseLogin = async (req: any, res: any) => {
     // Role check — already guaranteed by query above, but double-check for safety
     const userRole = user.role || 'farmer';
 
-    const sub = await SubscriptionMongo.findOne({ userId: user._id });
+    const sub = await SubscriptionMongo.findOne({ userId: String(user._id) });
     const id = user._id.toString();
     const access = signAccess({ id, role: userRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
     const refresh = signRefresh({ id, col: 'user' });
@@ -449,9 +449,9 @@ export const firebaseRegister = async (req: any, res: any) => {
     const targetRole = role || 'farmer';
 
     // Strictly verify the Firebase ID token (no static bypass)
-    let decoded: admin.auth.DecodedIdToken;
+    let decoded: DecodedIdToken;
     try {
-      decoded = await admin.auth().verifyIdToken(firebaseToken);
+      decoded = await getAuth().verifyIdToken(firebaseToken);
     } catch (firebaseErr: any) {
       console.error('[Firebase Register] Token verification failed:', firebaseErr.message);
       return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
@@ -582,7 +582,7 @@ export const otpLogin = async (req: any, res: any) => {
       });
 
     // Step 4: Issue JWT
-    const sub    = await SubscriptionMongo.findOne({ userId: user._id });
+    const sub    = await SubscriptionMongo.findOne({ userId: String(user._id) });
     const id     = user._id.toString();
     const access = signAccess({ id, role: userRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
     const refresh = signRefresh({ id, col: 'user' });

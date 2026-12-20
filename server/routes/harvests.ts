@@ -54,7 +54,8 @@ router.get('/operations/assignable-staff', requireAnyPermission('harvests:view',
       StaffUser.find({ active: { $ne: false } }).select('_id name role').sort({ name: 1 }).lean(),
       CoreAdminUser.find({
         isActive: { $ne: false },
-        role: { $in: ['owner', 'super_admin', 'admin', 'operations_admin', 'sales_admin', 'inventory_admin'] },
+        // Legacy owner/admin rows may predate the schema role enum.
+        role: { $in: ['owner', 'super_admin', 'admin', 'operations_admin', 'sales_admin', 'inventory_admin'] as any },
       })
         .select('_id name role')
         .sort({ name: 1 })

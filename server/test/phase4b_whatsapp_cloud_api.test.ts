@@ -177,6 +177,9 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
   const originalFetch = globalThis.fetch;
 
   process.env.NODE_ENV = 'test';
+  // The test switches NODE_ENV to production to exercise the real rate limiter.
+  // Use an isolated explicit secret so JWT verification stays valid across that switch.
+  process.env.JWT_SECRET = 'synthetic-whatsapp-rate-limiter-test-only';
   process.env.WHATSAPP_API_TOKEN = 'synthetic-sandbox-token-value';
   process.env.WHATSAPP_PHONE_NUMBER_ID = '1492104770655248';
   process.env.WHATSAPP_WABA_ID = '4793462374314104';

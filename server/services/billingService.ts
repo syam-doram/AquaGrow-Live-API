@@ -746,7 +746,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           payloadHash,
           ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
           createdBy,
-        },
+        } as mongoose.AnyObject, // Mongoose casts validated request-derived values and enforces its schema on create.
       ],
       { session }
     );
@@ -1117,7 +1117,7 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
           ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy,
-        },
+        } as mongoose.AnyObject, // Mongoose casts validated request-derived values and enforces its schema on create.
       ],
       { session }
     );

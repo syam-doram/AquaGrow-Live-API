@@ -1404,14 +1404,14 @@ adminApi.post('/ai/market-insights', authenticate, requireAnyAdmin, async (req: 
 
 
 // â”€â”€â”€ FCM Helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-const sendFCM = async (token: string, payload: admin.messaging.Message): Promise<boolean> => {
+const sendFCM = async (token: string, payload: Message): Promise<boolean> => {
   if (!token) return false;
-  if (admin.apps.length > 0) {
+  if (getApps().length > 0) {
     try {
       // Always inject the token into the message â€” callers build the payload
       // without it since the token is looked up separately.
-      const msg: admin.messaging.Message = { ...payload, token };
-      await admin.messaging().send(msg);
+      const msg: Message = { ...payload, token };
+      await getMessaging().send(msg);
       return true;
     } catch (err: any) {
       console.warn('[FCM-ERROR]', err.message);
@@ -1656,11 +1656,11 @@ farmer.post('/push/test', authenticate, async (req: AuthenticatedRequest, res) =
     if (!user?.fcmToken) {
       return res.status(400).json({ ok: false, reason: 'No FCM token registered for this user. Open the app first.' });
     }
-    if (admin.apps.length === 0) {
+    if (getApps().length === 0) {
       return res.status(500).json({ ok: false, reason: 'Firebase Admin SDK not initialized. Check FIREBASE_SERVICE_ACCOUNT_KEY env var.' });
     }
 
-    const msg: admin.messaging.Message = {
+    const msg: Message = {
       token: user.fcmToken,
       notification: {
         title: 'âœ… AquaGrow Test Notification',
@@ -1682,7 +1682,7 @@ farmer.post('/push/test', authenticate, async (req: AuthenticatedRequest, res) =
 
     const sent = await sendFCM(user.fcmToken, msg);
     console.log(`[TEST-PUSH] ${sent ? 'âœ… Sent' : 'âŒ Failed'} â†’ ${user.name || userId}`);
-    res.json({ ok: sent, userId, tokenTail: user.fcmToken.slice(-8), firebaseApps: admin.apps.length });
+    res.json({ ok: sent, userId, tokenTail: user.fcmToken.slice(-8), firebaseApps: getApps().length });
   } catch (e: any) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -1755,7 +1755,7 @@ farmer.post('/push/weather-alert', authenticate, async (req: AuthenticatedReques
           ? 'https://aquagrow.onrender.com/assets/push/hot.png'
           : 'https://aquagrow.onrender.com/assets/push/sunny.png';
 
-    const message: admin.messaging.Message = {
+    const message: Message = {
       token: user.fcmToken,
       notification: {
         title: `${emoji} ${alertTitle}`,
@@ -1823,7 +1823,7 @@ farmer.post('/push/aerator-check', authenticate, async (req: AuthenticatedReques
     }
 
     const docStage = Number(doc) <= 20 ? 'Nursery' : Number(doc) <= 40 ? 'Early Growth' : Number(doc) <= 60 ? 'Mid Growth' : 'Pre-Harvest';
-    const message: admin.messaging.Message = {
+    const message: Message = {
       token: user.fcmToken,
       notification: {
         title: `ðŸ’¨ Aerator Check Required â€” DOC ${doc}`,
@@ -2004,7 +2004,7 @@ farmer.post('/push/iot-alert', authenticate, async (req: AuthenticatedRequest, r
 
     const meta = ALERT_META[alertType] || ALERT_META['connection_lost'];
 
-    const message: admin.messaging.Message = {
+    const message: Message = {
       token: user.fcmToken,
       notification: {
         title: `${meta.emoji} ${meta.title}`,
@@ -2160,7 +2160,7 @@ farmer.post('/push/harvest-update', authenticate, async (req: AuthenticatedReque
     const stageColor = harvestStageColors[status] ?? '#10B981';
     const msgBody = meta.body(pondName || 'Your Pond');
 
-    const msgPayload: admin.messaging.Message = {
+    const msgPayload: Message = {
       token: user.fcmToken,
       notification: {
         title: `${meta.emoji} ${meta.title}`,
@@ -2208,9 +2208,11 @@ farmer.post('/push/harvest-update', authenticate, async (req: AuthenticatedReque
 });
 
 
-import admin from 'firebase-admin';
+import { cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getMessaging, type Message } from 'firebase-admin/messaging';
+import { getStorage } from 'firebase-admin/storage';
 
-let adminStorage: ReturnType<typeof admin.storage> | null = null;
+let adminStorage: ReturnType<typeof getStorage> | null = null;
 
 // â”€â”€â”€ Firebase Admin Setup (for Push Notifications + Storage uploads) â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Note: In Production, set FIREBASE_SERVICE_ACCOUNT_KEY in .env
@@ -2220,12 +2222,12 @@ try {
     : null;
 
   if (serviceAccount) {
-    admin.initializeApp({
-      credential: admin.credential.cert(serviceAccount),
+    initializeApp({
+      credential: cert(serviceAccount),
       storageBucket: process.env.FIREBASE_STORAGE_BUCKET?.trim() ||
         `${serviceAccount.project_id}.firebasestorage.app`,
     });
-    adminStorage = admin.storage();
+    adminStorage = getStorage();
     console.log('[FCM Engine] Initialized Successfully');
     console.log('[Storage] Admin Storage ready for community image uploads');
   } else {
@@ -2251,7 +2253,7 @@ const runPushEngine = async () => {
     for (const u of users) {
       if (!u.fcmToken || !u.notifications) continue;
 
-      const ponds = await PondMongo.find({ userId: u._id || u.id });
+      const ponds = await PondMongo.find({ userId: String(u._id || u.id) });
 
       for (const p of ponds) {
         if (p.status !== 'active' || !p.stockingDate) continue;
@@ -2276,7 +2278,7 @@ const runPushEngine = async () => {
 
         if (isAeratorDue && aeratorNotUpdated && !isSnoozed && doc > 0) {
           const stageLabel = doc <= 20 ? 'Nursery Stage' : doc <= 40 ? 'Early Growth Stage' : doc <= 60 ? 'Mid Growth Stage' : 'Pre-Harvest Stage';
-          const aeratorMsg: admin.messaging.Message = {
+          const aeratorMsg: Message = {
             token: u.fcmToken!,
             notification: {
               title: `ðŸ’¨ Aerator Check Due â€” DOC ${doc}`,
@@ -2450,7 +2452,7 @@ const runPushEngine = async () => {
               : 'https://aquagrow.onrender.com/assets/push/milestone.png');
           const richColor = milestoneData?.color || color;
 
-          const fullMessage: admin.messaging.Message = {
+          const fullMessage: Message = {
             token: u.fcmToken!,
             notification: {
               title: alertTitle,
@@ -2534,7 +2536,7 @@ const runPushEngine = async () => {
             ? 'https://aquagrow.onrender.com/assets/push/hot.png'
             : 'https://aquagrow.onrender.com/assets/push/sunny.png';
 
-      const wxMsg: admin.messaging.Message = {
+      const wxMsg: Message = {
         token: u.fcmToken!,
         notification: {
           title: `${wxEmoji} ${topAlert.title}`,

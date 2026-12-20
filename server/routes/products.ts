@@ -70,14 +70,14 @@ function resolveProductTaxState(input: {
   hsnCode?: string;
   taxClassificationStatus?: string;
   taxVerified?: boolean;
-}) {
+}): { taxClassificationStatus: (typeof TAX_CLASSIFICATION_VALUES)[number]; taxVerified: boolean } {
   const gst = Number(input.gstRate ?? 0);
   const rawStatus = input.taxClassificationStatus ? String(input.taxClassificationStatus).trim() : '';
   const hasHsn = Boolean(input.hsnCode && String(input.hsnCode).trim());
 
   if (gst > 0) {
     return {
-      taxClassificationStatus: rawStatus === 'taxable' || !rawStatus ? 'taxable' : (TAX_CLASSIFICATION_VALUES.includes(rawStatus as any) ? rawStatus : 'taxable'),
+      taxClassificationStatus: rawStatus === 'taxable' || !rawStatus ? 'taxable' : (TAX_CLASSIFICATION_VALUES.includes(rawStatus as any) ? rawStatus as (typeof TAX_CLASSIFICATION_VALUES)[number] : 'taxable'),
       taxVerified: input.taxVerified !== undefined ? Boolean(input.taxVerified) : hasHsn,
     };
   }
@@ -553,7 +553,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     }
 
     const resolvedPackageType = packageType ? String(packageType).trim() : normalizePackageType(undefined, unit || baseStockUnit);
-    if (packageType && !isValidPackageType(resolvedPackageType)) {
+    if (!isValidPackageType(resolvedPackageType)) {
       return res.status(400).json({ error: 'packageType must be one of: Bag, Bottle, Packet, Box, Can, Piece' });
     }
 
@@ -753,7 +753,9 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       totalPurchaseCostPaise,
       landedCostPerUnit: landedCostPerUnitPaise != null ? fromPaise(landedCostPerUnitPaise) : undefined,
       landedCostPerUnitPaise,
-      defaultScheme: defaultScheme ? String(defaultScheme).trim() : undefined,
+      defaultScheme: defaultScheme ? (typeof defaultScheme === 'object' && !Array.isArray(defaultScheme)
+        ? { buyQty: defaultScheme.buyQty, freeQty: defaultScheme.freeQty, notes: defaultScheme.notes }
+        : { notes: String(defaultScheme).trim() }) : undefined,
       isReturnable: isReturnable !== undefined ? Boolean(isReturnable) : true,
       returnPolicyNotes: returnPolicyNotes ? String(returnPolicyNotes).trim() : undefined,
       stockQuantity: 0,
