@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: aquagrow-live-api
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /api/v1/ready
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ENABLE_BACKGROUND_JOBS
+        value: "false"
+      - key: DISABLE_AUTO_INDEX
+        value: "true"
+      - key: ENABLE_TEST_AUTH_BYPASS
+        value: "false"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: REFRESH_TOKEN_SECRET
+        sync: false
+      - key: FACTORY_KEY
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_KEY
+        sync: false
