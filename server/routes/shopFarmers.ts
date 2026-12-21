@@ -4,6 +4,10 @@
  */
 import express from 'express';
 import { ShopFarmer } from '../models/shopFarmer.js';
+import { FarmerAgreementPdf } from '../models/farmerAgreementPdf.js';
+import { storedAgreementBytes } from '../services/farmerAgreementDocument.js';
+import { queueCultureAfterAgreement, queueFarmerWelcome } from '../services/farmerLifecycleWhatsApp.js';
+import mongoose from 'mongoose';
 import { SequenceCounter } from '../models/sequenceCounter.js';
 import { ShopCulture } from '../models/culture.js';
 import { CompanyMaster } from '../models/companyMaster.js';
@@ -360,6 +364,7 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       creditDueDays,
       customerCategory,
       whatsappOptIn,
+      whatsappLifecycleOptIn,
     } = req.body;
     if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
     if (!phoneNumber?.trim()) return res.status(400).json({ error: 'Phone number is required' });
@@ -407,7 +412,8 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       district: district?.trim(),
       notes: notes?.trim(),
       customerCategory: customerCategory === 'cash_customer' ? 'cash_customer' : 'shop_farmer',
-      whatsappOptIn: Boolean(whatsappOptIn),
+      whatsappOptIn: whatsappOptIn === true,
+      whatsappLifecycleOptIn: whatsappLifecycleOptIn === true,
       creditDueDays: creditDueDays != null ? Math.max(0, Number(creditDueDays)) : 30,
       totalCredit: 0,
       totalCreditPaise: 0,
@@ -425,6 +431,7 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       after: farmer.toObject(),
     });
 
+    await queueFarmerWelcome(farmer);
     res.status(201).json(serializeShopFarmer(farmer, req.user?.role, true));
   } catch (err) {
     sendErpError(res, err, '[shopFarmers POST]');
@@ -448,6 +455,7 @@ router.put('/:id', requireAnyAdmin, requirePermission('farmers:edit'), async (re
       district,
       notes,
       whatsappOptIn,
+      whatsappLifecycleOptIn,
       creditDueDays,
       isActive,
       creditLimit,
@@ -533,6 +541,13 @@ router.put('/:id', requireAnyAdmin, requirePermission('farmers:edit'), async (re
     if (district !== undefined)      updates.district = district ? String(district).trim() : '';
     if (notes !== undefined)         updates.notes = notes ? String(notes).trim() : '';
     if (whatsappOptIn !== undefined) updates.whatsappOptIn = Boolean(whatsappOptIn);
+    // Historical invoice opt-ins are not assumed to cover signed agreements.
+    if (whatsappLifecycleOptIn !== undefined) updates.whatsappLifecycleOptIn = whatsappLifecycleOptIn === true;
+    else {
+      const nextRecipient = (updates.whatsappNumber !== undefined ? updates.whatsappNumber : before.whatsappNumber)
+        || (updates.phoneNumber !== undefined ? updates.phoneNumber : before.phoneNumber);
+      if (normalizePhoneNumber(nextRecipient) !== normalizePhoneNumber(before.whatsappNumber || before.phoneNumber)) updates.whatsappLifecycleOptIn = false;
+    }
     if (isActive !== undefined)      updates.isActive = Boolean(isActive);
 
     const changedFields: Array<{ field: string; oldValue: any; newValue: any }> = [];
@@ -1000,9 +1015,26 @@ router.get('/:id/statement', requirePermission('finance:ledger:view'), async (re
   }
 });
 
+// Authenticated original signed PDF download. No public document URL or raw bytes in lists/audits.
+router.get('/:id/agreements/:agreementId/pdf', requireAnyAdmin, requireAnyPermission('farmers:credit:manage', 'farmers:edit'), async (req: any, res) => {
+  try {
+    if (![req.params.id, req.params.agreementId].every(id => mongoose.Types.ObjectId.isValid(id))) return res.status(400).json({error:'Invalid agreement reference'});
+    const farmer: any = await ShopFarmer.findOne({_id:req.params.id,'agreementDocs._id':req.params.agreementId}).select('_id').lean();
+    if (!farmer) return res.status(404).json({error:'Agreement not found'});
+    const doc: any = await FarmerAgreementPdf.findOne({_id:req.params.agreementId,farmerId:farmer._id}).select('+pdf').lean();
+    const bytes = storedAgreementBytes(doc);
+    if (!bytes) return res.status(404).json({error:'Signed PDF not attached or invalid'});
+    res.setHeader('Content-Type','application/pdf');
+    res.setHeader('Content-Disposition','attachment; filename="signed-agreement.pdf"');
+    res.setHeader('Cache-Control','private, no-store');
+    res.setHeader('X-Content-Type-Options','nosniff');
+    res.send(bytes);
+  } catch(err) { sendErpError(res,err,'[agreement PDF GET]'); }
+});
+
 router.post('/:id/agreements', requireAnyAdmin, requirePermission('farmers:edit'), async (req: any, res) => {
   try {
-    const { documentType, documentNumber, title, fileUrl, signedAt, validUntil, notes, verifyImmediately } = req.body;
+    const { documentType, documentNumber, title, fileUrl, signedAt, validUntil, notes, verifyImmediately, signedPdf, cultureId } = req.body;
     if (!documentType) return res.status(400).json({ error: 'documentType is required' });
 
     const farmer = await addFarmerAgreementDocument({
@@ -1016,9 +1048,12 @@ router.post('/:id/agreements', requireAnyAdmin, requirePermission('farmers:edit'
       validUntil,
       notes,
       uploadedBy: req.user.id,
-      verifyImmediately: Boolean(verifyImmediately),
+      verifyImmediately: verifyImmediately === true,
+      signedPdf,
+      cultureId,
     });
 
+    await queueCultureAfterAgreement(farmer);
     res.status(201).json(serializeShopFarmer(farmer, req.user?.role, true));
   } catch (err) {
     sendErpError(res, err, '[shopFarmers agreements POST]');

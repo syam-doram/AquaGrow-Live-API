@@ -14,6 +14,7 @@ import {
   WhatsAppWebhookEvent,
 } from '../models/whatsapp.js';
 import { buildInvoiceShareText, WhatsAppService } from '../services/whatsappService.js';
+import { dispatchLifecycleMessage, isLifecycleType } from '../services/farmerLifecycleWhatsApp.js';
 import { authenticate, requireAnyAdmin, requirePermission, requireSuperAdmin } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
@@ -281,6 +282,13 @@ router.post('/retry/:id', requireAnyAdmin, requirePermission('whatsapp:manage'),
         error: 'Previous Meta API attempt had an ambiguous outcome. Pass confirmAmbiguousOverride after verifying delivery.',
         code: 'AMBIGUOUS_SEND_LOCKED',
       });
+    }
+
+    if (isLifecycleType(msg.messageType)) {
+      if (msg.ambiguousFailure || msg.status === 'ambiguous_review_required') return res.status(409).json({error:'Verify the previous send manually. Lifecycle notifications cannot override an ambiguous send.'});
+      const result = await dispatchLifecycleMessage(String(msg._id), true);
+      if (['disabled','duplicate_or_locked'].includes(result.status)) return res.status(409).json({error:'Notification disabled or locked; duplicate send prevented.'});
+      return res.json(result);
     }
 
     if (msg.messageType === 'invoice' && msg.referenceId) {

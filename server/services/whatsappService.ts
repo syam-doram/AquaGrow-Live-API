@@ -494,7 +494,7 @@ export class WhatsAppService {
    * Uploads binary PDF bytes to Meta Cloud API `/{phone_number_id}/media`.
    * Any failure here happens strictly BEFORE sending the message, so it is safe to retry.
    */
-  private static async uploadPdfMedia(params: {
+  static async uploadPdfMedia(params: {
     pdfBuffer: Buffer;
     filename: string;
     token: string;

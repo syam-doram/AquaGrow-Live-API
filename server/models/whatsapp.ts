@@ -61,7 +61,7 @@ const WhatsAppMessageSchema = new mongoose.Schema(
     direction:                 { type: String, enum: ['outbound', 'inbound'], default: 'outbound' },
     messageType: {
       type: String,
-      enum: ['invoice', 'expiry_alert', 'payment_reminder', 'thank_you', 'dosage_instructions', 'sandbox_test'],
+      enum: ['invoice', 'expiry_alert', 'payment_reminder', 'thank_you', 'dosage_instructions', 'sandbox_test', 'account_welcome', 'culture_agreement'],
     },
     referenceId:               { type: mongoose.Schema.Types.ObjectId },
     invoiceNumber:             { type: String },

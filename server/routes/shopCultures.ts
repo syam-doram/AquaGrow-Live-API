@@ -6,6 +6,8 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { ShopCulture } from '../models/culture.js';
+import { selectSignedCultureAgreement } from '../services/farmerAgreementDocument.js';
+import { queueCultureAgreement } from '../services/farmerLifecycleWhatsApp.js';
 import { HarvestDraft, Invoice, LedgerEntry, Payment } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
@@ -54,7 +56,7 @@ router.post('/', requirePermission('cultures:manage'), async (req: any, res) => 
     if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
 
     const culture = await withTransaction(async (session) => {
-      await requireShopFarmer(farmerId, session);
+      const farmer = await requireShopFarmer(farmerId, session);
 
       if (allowMultiple === false) {
         const activeCulture = await ShopCulture.findOne({ farmerId, status: 'active' }).session(session);
@@ -90,6 +92,20 @@ router.post('/', requirePermission('cultures:manage'), async (req: any, res) => 
         { session }
       );
 
+      // A verified agreement uploaded before culture start belongs to this cycle only.
+      // Bind it transactionally, so it cannot be reused for a different future culture.
+      const pendingAgreement = selectSignedCultureAgreement(farmer, created);
+      if (pendingAgreement && !pendingAgreement.cultureId) {
+        const before = farmer.toObject();
+        pendingAgreement.cultureId = created._id;
+        await farmer.save({ session });
+        await logAudit({
+          tenantId: req.user.tenantId || 'shop', action: 'FARMER_AGREEMENT_LINK_CULTURE',
+          userId: req.user.id, collection: 'shopfarmers', documentId: farmer._id,
+          before, after: farmer.toObject(), session,
+        });
+      }
+
       await logAudit({
         tenantId: req.user.tenantId || 'shop',
         action: 'CULTURE_START',
@@ -112,6 +128,7 @@ router.post('/', requirePermission('cultures:manage'), async (req: any, res) => 
       });
     }
 
+    await queueCultureAgreement(String((culture as any).created._id));
     res.status(201).json((culture as any).created);
   } catch (err) {
     sendErpError(res, err, '[shopCultures POST]');

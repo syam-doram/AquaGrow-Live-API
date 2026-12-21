@@ -7,6 +7,8 @@ import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise } from '../utils/money.js';
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
+import { FarmerAgreementPdf } from '../models/farmerAgreementPdf.js';
+import { decodeAgreementPdf } from './farmerAgreementDocument.js';
 
 /** Normalizes Indian mobile numbers into canonical 10-digit lookup key where applicable. */
 export function normalizePhoneNumber(phone: string): string {
@@ -316,13 +318,33 @@ export async function addFarmerAgreementDocument(params: {
   notes?: string;
   uploadedBy: string;
   verifyImmediately?: boolean;
+  signedPdf?: unknown;
+  cultureId?: string;
 }) {
+  const pdf = decodeAgreementPdf(params.signedPdf);
+  if (pdf && (params.documentType !== 'credit_agreement' || !params.verifyImmediately || !params.documentNumber?.trim() || !params.signedAt || !Number.isFinite(new Date(params.signedAt).getTime()) || new Date(params.signedAt) > new Date())) {
+    throw new ErpError(400, 'SIGNED_AGREEMENT_REQUIRED', 'A signed credit agreement needs its reference number, signed date and authorized verification.');
+  }
   return withTransaction(async (session) => {
     const farmer = await requireShopFarmer(params.farmerId, session);
     const before = farmer.toObject();
+    let cultureId = params.cultureId;
+    if (cultureId) {
+      if (!mongoose.Types.ObjectId.isValid(cultureId)) throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid culture selection.');
+      const culture = await ShopCulture.findOne({ _id: cultureId, farmerId: farmer._id, status: 'active' }).session(session);
+      if (!culture) throw new ErpError(400, 'INVALID_CULTURE_ID', 'Select an active culture belonging to this farmer.');
+    } else if (pdf) {
+      const active = await ShopCulture.find({ farmerId: farmer._id, status: 'active' }).select('_id').limit(2).session(session);
+      if (active.length > 1) throw new ErpError(400, 'CULTURE_SELECTION_REQUIRED', 'Select the active culture for this signed agreement.');
+      if (active.length === 1) cultureId = String(active[0]._id);
+    }
+    const agreementId = new mongoose.Types.ObjectId();
 
     farmer.agreementDocs = farmer.agreementDocs || [];
     farmer.agreementDocs.push({
+      _id: agreementId,
+      cultureId: cultureId || undefined,
+      hasSignedPdf: Boolean(pdf),
       documentType: params.documentType,
       documentNumber: params.documentNumber?.trim(),
       title: params.title?.trim() || params.documentType,
@@ -337,6 +359,7 @@ export async function addFarmerAgreementDocument(params: {
     });
 
     await farmer.save({ session });
+    if (pdf) await FarmerAgreementPdf.create([{ _id: agreementId, farmerId: farmer._id, pdf, sizeBytes: pdf.length }], { session });
 
     await logAudit({
       tenantId: params.tenantId || 'shop',

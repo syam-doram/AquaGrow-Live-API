@@ -45,6 +45,7 @@ import shopExpensesRoutes from './routes/shopExpenses.js';
 import shopAttendanceRoutes from './routes/shopAttendance.js';
 import shopPayrollRoutes from './routes/shopPayroll.js';
 import shopDiscountsRoutes from './routes/discounts.js';
+import { drainLifecycleNotifications } from './services/farmerLifecycleWhatsApp.js';
 import buyersRoutes from './routes/buyers.js';
 import buyerPaymentsRoutes from './routes/buyerPayments.js';
 import cashBankRoutes from './routes/cashBank.js';
@@ -2621,6 +2622,12 @@ if (process.env.NODE_ENV !== 'test') {
       connectProviderDB().catch(() => { });
 
 
+      // Dedicated opt-in lifecycle outbox worker. It does not enable unrelated background jobs.
+      if (process.env.WHATSAPP_AUTO_WELCOME === 'true' || process.env.WHATSAPP_AUTO_CULTURE_AGREEMENT === 'true') {
+        const drain = () => void drainLifecycleNotifications().catch(() => console.warn('[Farmer lifecycle WhatsApp] queue check failed'));
+        drain();
+        setInterval(drain, 60_000).unref();
+      }
       if (process.env.ENABLE_BACKGROUND_JOBS !== 'false') {
         startIoTAlertJob(sendFCM);
         runPushEngine().catch(e => console.error('[Push Engine] Startup run failed:', e));
