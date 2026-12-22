@@ -1,3 +1,4 @@
+import { resolveReturnInvoiceLine, returnLineKey } from './invoiceReturnLine.js';
 /**
  * Farmer Product Returns, Inspection, Batch/Quarantine Disposition,
  * Completed-Culture Statement Revision & Inventory Quarantine Write-Off Service.
@@ -166,11 +167,24 @@ export async function listReturnEligibleInvoices(params: {
 
   const approvedByInvProd = new Map<string, number>();
   const pendingByInvProd = new Map<string, number>();
+  const ambiguousKeys = new Set<string>();
   for (const r of returns) {
     const isPending = r.approvalStatus === 'PENDING_APPROVAL' || r.refundStatus === 'pending_approval';
     const map = isPending ? pendingByInvProd : approvedByInvProd;
     for (const it of r.items || []) {
-      const k = `${String(r.invoiceId)}::${String(it.productId)}`;
+      const inv = invoices.find(i => String(i._id) === String(r.invoiceId));
+      let line: any;
+      try { line = resolveReturnInvoiceLine(inv, it); } catch {
+        // Ambiguous legacy returns cannot be allocated to a specific financial line.
+        for (const candidate of inv?.items || []) {
+          if (String(candidate.productId?._id || candidate.productId) === String(it.productId)) {
+            const key = `${String(r.invoiceId)}::${returnLineKey(candidate)}`;
+            ambiguousKeys.add(key);
+          }
+        }
+        continue;
+      }
+      const k = `${String(r.invoiceId)}::${returnLineKey(line)}`;
       map.set(k, (map.get(k) || 0) + Number(it.quantity || 0));
     }
   }
@@ -179,11 +193,12 @@ export async function listReturnEligibleInvoices(params: {
   return safeInvoices.map((inv: any) => {
     const items = (inv.items || []).map((it: any) => {
       const pid = String(it.productId?._id || it.productId);
-      const k = `${String(inv._id)}::${pid}`;
+      const k = `${String(inv._id)}::${returnLineKey(it)}`;
       const billedQty = Number(it.quantity || 0);
       const approvedQty = approvedByInvProd.get(k) || 0;
       const pendingQty = pendingByInvProd.get(k) || 0;
-      const returnableQty = Math.max(0, Math.round((billedQty - approvedQty - pendingQty) * 1_000_000) / 1_000_000);
+      const ambiguous = ambiguousKeys.has(k) || (!it.saleLineId && (inv.items || []).filter((x:any)=>String(x.productId?._id || x.productId)===pid).length > 1);
+      const returnableQty = ambiguous ? 0 : Math.max(0, Math.round((billedQty - approvedQty - pendingQty) * 1_000_000) / 1_000_000);
       const prodObj = it.productId && typeof it.productId === 'object' ? it.productId : {};
       return {
         ...it,
@@ -194,6 +209,7 @@ export async function listReturnEligibleInvoices(params: {
         approvedReturnedQuantity: approvedQty,
         pendingReturnedQuantity: pendingQty,
         remainingReturnableQuantity: returnableQty,
+        ...(ambiguous ? { returnReviewRequired: true } : {}),
       };
     });
     return {
@@ -207,7 +223,7 @@ export async function listReturnEligibleInvoices(params: {
 export async function createSaleReturnRequest(params: {
   tenantId?: string;
   invoiceId: string;
-  items: Array<{ productId: string; quantity: number; conditionGrade?: ReturnConditionGrade; condition?: string; batchId?: string }>;
+  items: Array<{ productId: string; saleLineId?: string; quantity: number; conditionGrade?: ReturnConditionGrade; condition?: string; batchId?: string }>;
   refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI' | 'Bank';
   returnDate?: string | Date;
   reason: string;
@@ -251,7 +267,7 @@ export async function createSaleReturnRequest(params: {
     const priorMap = new Map<string, { qty: number; taxablePaise: number; gstPaise: number; totalPaise: number; discSharePaise: number }>();
     for (const pr of priorReturns) {
       for (const it of pr.items || []) {
-        const pid = String(it.productId);
+        const pid = returnLineKey(resolveReturnInvoiceLine(invoice, it));
         const cur = priorMap.get(pid) || { qty: 0, taxablePaise: 0, gstPaise: 0, totalPaise: 0, discSharePaise: 0 };
         cur.qty += Number(it.quantity || 0);
         cur.taxablePaise += Number(it.taxableAdjustmentPaise || 0);
@@ -272,7 +288,7 @@ export async function createSaleReturnRequest(params: {
       if (!rawItem.productId || !Number.isFinite(qty) || qty <= 0) {
         throw new ErpError(400, 'INVALID_RETURN_ITEM', 'Valid productId and positive quantity are required.');
       }
-      const invItem = invoice.items.find((i: any) => String(i.productId) === String(rawItem.productId));
+      const invItem = resolveReturnInvoiceLine(invoice, rawItem);
       if (!invItem) {
         throw new ErpError(400, 'PRODUCT_NOT_ON_INVOICE', `Product ${rawItem.productId} is not on invoice ${invoice.invoiceNumber}.`);
       }
@@ -282,7 +298,7 @@ export async function createSaleReturnRequest(params: {
         throw new ErpError(422, 'PRODUCT_NOT_RETURNABLE', `Product "${prod.name}" is marked non-returnable.`);
       }
 
-      const pid = String(invItem.productId);
+      const pid = returnLineKey(invItem);
       const invQty = Number(invItem.quantity || 0);
       const prev = priorMap.get(pid) || { qty: 0, taxablePaise: 0, gstPaise: 0, totalPaise: 0, discSharePaise: 0 };
       const remainingQty = invQty - prev.qty;
@@ -313,6 +329,7 @@ export async function createSaleReturnRequest(params: {
 
       returnItems.push({
         productId: invItem.productId,
+        saleLineId: invItem.saleLineId,
         productName: invItem.productName || prod?.name || 'Product',
         hsnCode: invItem.hsnCode || prod?.hsnCode,
         quantity: qty,
@@ -387,7 +404,7 @@ export async function createSaleReturnRequest(params: {
 export async function inspectAndApproveSaleReturn(params: {
   tenantId?: string;
   returnId: string;
-  inspectedItems?: Array<{ productId: string; conditionGrade: ReturnConditionGrade }>;
+  inspectedItems?: Array<{ productId: string; saleLineId?: string; conditionGrade: ReturnConditionGrade }>;
   refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI' | 'Bank';
   financialAccountId?: string;
   inspectionNotes?: string;
@@ -434,7 +451,7 @@ export async function inspectAndApproveSaleReturn(params: {
     const otherApprovedQty = new Map<string, number>();
     for (const r of approvedOthers) {
       for (const it of r.items || []) {
-        const k = String(it.productId);
+        const k = returnLineKey(resolveReturnInvoiceLine(invoice, it));
         otherApprovedQty.set(k, (otherApprovedQty.get(k) || 0) + Number(it.quantity || 0));
       }
     }
@@ -442,15 +459,15 @@ export async function inspectAndApproveSaleReturn(params: {
     const overrideMap = new Map<string, ReturnConditionGrade>();
     for (const ov of params.inspectedItems || []) {
       if (ov.productId && VALID_GRADES.has(ov.conditionGrade)) {
-        overrideMap.set(String(ov.productId), ov.conditionGrade);
+        overrideMap.set(returnLineKey(resolveReturnInvoiceLine(invoice, ov)), ov.conditionGrade);
       }
     }
 
     const creditNoteNumber = saleReturn.creditNoteNumber || (await nextSequenceNumber('CN', { tenantId, dateScope: 'day', session }));
 
     for (const retItem of saleReturn.items || []) {
-      const pid = String(retItem.productId);
-      const invItem = invoice.items.find((i: any) => String(i.productId) === pid);
+      const invItem = resolveReturnInvoiceLine(invoice, retItem);
+      const pid = returnLineKey(invItem);
       if (!invItem) throw new ErpError(400, 'PRODUCT_NOT_ON_INVOICE', `Product ${pid} missing from invoice.`);
       const invQty = Number(invItem.quantity || 0);
       const prevAppr = otherApprovedQty.get(pid) || 0;

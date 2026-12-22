@@ -574,6 +574,13 @@ export function computeDraftFingerprint(params: {
   farmerId?: string;
   lines: Array<{
     productId: string;
+    product?: any;
+    mrpPerPackagePaise?: number;
+    originalRatePaise?: number;
+    finalUnitPricePaise?: number;
+    totalPaise?: number;
+    taxableAmountPaise?: number;
+    gstAmountPaise?: number;
     unit: string;
     quantity: number;
     baseQuantity: number;
@@ -597,6 +604,16 @@ export function computeDraftFingerprint(params: {
     totalDiscountPaise: Number(params.totalDiscountPaise || 0),
     lines: params.lines.map((l) => ({
       productId: String(l.productId),
+      batchId: l.product?.pricingBatchId || null,
+      priceVersion: l.product?.pricingVersion || null,
+      hsnCode: l.product?.hsnCode || null,
+      taxStatus: l.product?.taxClassificationStatus || null,
+      mrpPaise: l.mrpPerPackagePaise ?? null,
+      originalRatePaise: l.originalRatePaise ?? null,
+      finalUnitPricePaise: l.finalUnitPricePaise ?? null,
+      totalPaise: l.totalPaise ?? null,
+      taxableAmountPaise: l.taxableAmountPaise ?? null,
+      gstAmountPaise: l.gstAmountPaise ?? null,
       unit: String(l.unit),
       quantity: Number(l.quantity),
       baseQuantity: Number(l.baseQuantity),

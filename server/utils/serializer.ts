@@ -264,6 +264,7 @@ export function serializeBatch(batch: any, userRole?: string): any {
   }
 
   if (!isFinancialAuthorized(userRole)) {
+    delete doc.salePrice;
     delete doc.unitCost;
     delete doc.unitCostPaise;
     delete doc.purchaseRate;

@@ -17,6 +17,8 @@ import {
   computeAllocationsCostExclGst,
   computeDraftFingerprint,
 } from './billingPricingEngine.js';
+import { planFefoBatchAllocations } from './inventoryService.js';
+import { splitBatchPricedLine } from './batchPricing.js';
 import { ErpError } from './erpErrors.js';
 import { nextSequenceNumber, parseIstDateRange } from './sequenceService.js';
 
@@ -95,103 +97,24 @@ export function resolveCallerDiscountLimits(
 }
 
 export async function simulateBatchAllocationsFEFO(
-  product: any,
-  baseQty: number,
-  preferredBatchId?: string
+  product: any, baseQty: number, preferredBatchId?: string, reserved = new Map<string, number>()
 ): Promise<{
-  allocations: Array<{ batchId?: any; batchNumber?: string; quantity: number; unitCostPaise?: number; purchaseRatePaise?: number }>;
+  allocations: any[];
   batchCostLookup: Map<string, { purchaseRatePaise?: number; landedCostPaise?: number; gstPercent?: number; taxBasis?: string }>;
 }> {
-  const batchCostLookup = new Map<
-    string,
-    { purchaseRatePaise?: number; landedCostPaise?: number; gstPercent?: number; taxBasis?: string }
-  >();
-
-  if (mongoose.connection.readyState !== 1 && !(Batch.find as any)?.mock) {
-    return { allocations: [], batchCostLookup };
-  }
-
-  if (!product.batchTracking) {
-    const batches: any[] = await Batch.find({
-      productId: product._id,
-      status: 'active',
-      availableQuantity: { $gt: 0 },
-    })
-      .sort({ expiryDate: 1, createdAt: 1 })
-      .lean();
-    if (batches.length === 0) return { allocations: [], batchCostLookup };
-    const allocations: any[] = [];
-    let rem = baseQty;
-    for (const b of batches) {
-      batchCostLookup.set(String(b._id), {
-        purchaseRatePaise: b.purchaseRatePaise,
-        landedCostPaise: b.landedCostPaise,
-        gstPercent: b.gstPercent,
-        taxBasis: b.taxBasis,
-      });
-      if (rem <= 0) break;
-      const avail = Number(b.availableQuantity ?? b.quantity ?? 0);
-      if (avail <= 0) continue;
-      const take = Math.min(rem, avail);
-      allocations.push({
-        batchId: b._id,
-        batchNumber: b.batchNumber,
-        quantity: take,
-        unitCostPaise: b.landedCostPaise ?? b.unitCostPaise ?? b.purchaseRatePaise ?? 0,
-        purchaseRatePaise: b.purchaseRatePaise,
-      });
-      rem = Math.round((rem - take) * 1_000_000) / 1_000_000;
-    }
-    return { allocations, batchCostLookup };
-  }
-
-  const now = new Date();
-  const nonExpiredBatches: any[] = await Batch.find({
-    productId: product._id,
-    status: 'active',
-    availableQuantity: { $gt: 0 },
-    $or: [{ expiryDate: { $gt: now } }, { expiryDate: null }, { expiryDate: { $exists: false } }],
-  })
-    .sort({ expiryDate: 1, createdAt: 1 })
-    .lean();
-
-  let ordered = nonExpiredBatches;
-  if (preferredBatchId) {
-    const idx = nonExpiredBatches.findIndex((b) => String(b._id) === String(preferredBatchId));
-    if (idx > 0) {
-      ordered = [nonExpiredBatches[idx], ...nonExpiredBatches.slice(0, idx), ...nonExpiredBatches.slice(idx + 1)];
-    }
-  }
-
-  const withExp = ordered.filter((b) => b.expiryDate != null);
-  const noExp = ordered.filter((b) => b.expiryDate == null);
-  ordered = preferredBatchId
-    ? ordered
-    : [...withExp.sort((a, b) => new Date(a.expiryDate).getTime() - new Date(b.expiryDate).getTime()), ...noExp];
-
-  const allocations: any[] = [];
-  let remaining = baseQty;
-  for (const b of ordered) {
-    batchCostLookup.set(String(b._id), {
-      purchaseRatePaise: b.purchaseRatePaise,
-      landedCostPaise: b.landedCostPaise,
-      gstPercent: b.gstPercent,
-      taxBasis: b.taxBasis,
-    });
-    if (remaining <= 0) break;
-    const avail = Number(b.availableQuantity ?? b.quantity ?? 0);
-    if (avail <= 0) continue;
-    const take = Math.min(remaining, avail);
-    allocations.push({
-      batchId: b._id,
-      batchNumber: b.batchNumber,
-      quantity: take,
-      unitCostPaise: b.landedCostPaise ?? b.unitCostPaise ?? b.purchaseRatePaise ?? 0,
-      purchaseRatePaise: b.purchaseRatePaise,
-    });
-    remaining = Math.round((remaining - take) * 1_000_000) / 1_000_000;
-  }
-  return { allocations, batchCostLookup };
+  const batchCostLookup = new Map<string, any>();
+  if (mongoose.connection.readyState !== 1 && !(Batch.find as any)?.mock) return { allocations: [], batchCostLookup };
+  const batches: any[] = await Batch.find({ productId: product._id, status: 'active', availableQuantity: { $gt: 0 } })
+    .sort({ expiryDate: 1, purchaseDate: 1, createdAt: 1 }).lean();
+  if (!product.batchTracking && !preferredBatchId && !batches.length) return { allocations: [], batchCostLookup };
+  const candidates = batches.filter(b => !preferredBatchId || String(b._id) === String(preferredBatchId)).map(b => ({
+    ...b, availableQuantity: Math.max(0, Number(b.availableQuantity ?? b.quantity ?? 0) - (reserved.get(String(b._id)) || 0))
+  }));
+  for (const b of candidates) batchCostLookup.set(String(b._id), b);
+  const plan = planFefoBatchAllocations(candidates, baseQty);
+  if (plan.shortage > 1e-6) throw new ErpError(409, 'INSUFFICIENT_BATCH_STOCK', `Insufficient eligible batch stock for "${product.name}".`);
+  for (const a of plan.allocations) reserved.set(String(a.batchId), (reserved.get(String(a.batchId)) || 0) + a.quantity);
+  return { allocations: plan.allocations, batchCostLookup };
 }
 
 export function evaluateDiscountGovernance(params: {
@@ -321,6 +244,8 @@ export async function previewBillingDraft(params: {
     batchCostLookup: Map<string, any>;
   }> = [];
 
+  const reserved = new Map<string, number>();
+  const reservedProduct = new Map<string, number>();
   for (const item of items) {
     const prod = prodMap.get(String(item.productId));
     if (!prod || prod.isActive === false) {
@@ -353,17 +278,14 @@ export async function previewBillingDraft(params: {
     const baseQty = isPackageContainerUnit(effUnit, prod.packageType)
       ? Math.round(qty * baseUnitsPerPackage * 1_000_000) / 1_000_000
       : normaliseQuantity(qty, effUnit, prod.packSize ?? undefined, prod.baseStockUnit, prod.unitConversions);
-    const sim = await simulateBatchAllocationsFEFO(prod, baseQty, item.batchId);
-
-    preparedItems.push({
-      product: prod,
-      unit: effUnit,
-      quantity: qty,
-      baseQuantity: baseQty,
-      discount: item,
-      simAllocations: sim.allocations,
-      batchCostLookup: sim.batchCostLookup,
-    });
+    const used = (reservedProduct.get(String(prod._id)) || 0) + baseQty;
+    if (mongoose.connection.readyState === 1 && Number(prod.stockQuantity || 0) + 1e-6 < used)
+      throw new ErpError(409, 'INSUFFICIENT_STOCK', `Insufficient stock for "${prod.name}".`);
+    reservedProduct.set(String(prod._id), used);
+    const sim = await simulateBatchAllocationsFEFO(prod, baseQty, item.batchId, reserved);
+    for (const line of splitBatchPricedLine(prod, effUnit, qty, baseQty, item, sim.allocations, billingMode)) {
+      preparedItems.push({ ...line, simAllocations: line.allocations, batchCostLookup: sim.batchCostLookup });
+    }
   }
 
   const summary = calculateBillingTotalsAndDiscounts({
@@ -450,6 +372,9 @@ export async function previewBillingDraft(params: {
     lines: summary.lines.map((l, idx) => ({
       productId: l.productId,
       productName: l.product.name,
+      batchId: l.product.pricingBatchId,
+      batchNumber: l.product.pricingBatchNumber,
+      priceVersion: l.product.pricingVersion,
       productCode: l.product.code,
       category: l.product.category,
       hsnCode: l.product.hsnCode,

@@ -39,6 +39,8 @@ import {
   validateFarmerCreditEligibility,
 } from './farmerCreditService.js';
 import { nextSequenceNumber, getIstDateKey } from './sequenceService.js';
+import { resolveReturnInvoiceLine, returnLineKey } from './invoiceReturnLine.js';
+import { splitBatchPricedLine } from './batchPricing.js';
 import { ErpError } from './erpErrors.js';
 import { postFinancialTransaction } from './cashBankService.js';
 
@@ -218,6 +220,7 @@ export interface CreateSaleInvoiceParams {
   idempotencyKey?: string;
   canOverrideDiscount?: boolean;
   userRole?: string;
+  expectedPricingFingerprint?: string;
   createdBy: string;
 }
 
@@ -242,6 +245,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     idempotencyKey,
     canOverrideDiscount = false,
     userRole,
+    expectedPricingFingerprint,
     createdBy,
   } = params;
 
@@ -372,20 +376,6 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           }
         }
       }
-      const preReadiness = evaluateProductBillingReadiness(preCheckProd);
-      if (!preReadiness.billingEligible) {
-        throw new ErpError(
-          422,
-          preReadiness.primaryErrorCode || 'INVALID_PRODUCT_PRICING',
-          preReadiness.primaryErrorMessage || `Product "${preCheckProd.name}" has incomplete or invalid pricing.`,
-          {
-            productId: String(preCheckProd._id),
-            code: preCheckProd.code,
-            billingErrors: preReadiness.billingErrors,
-            adminReviewFlags: preReadiness.adminReviewFlags,
-          }
-        );
-      }
 
       const effBilledUnit =
         reqUnit ||
@@ -407,13 +397,13 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         session,
       });
 
-      deductedEntries.push({
-        prod: deduction.product,
-        clientItem,
-        qty,
-        effBilledUnit,
-        deduction,
-      });
+      for (const line of splitBatchPricedLine(deduction.product, effBilledUnit, qty, deduction.baseQuantity, clientItem, deduction.allocations, resolvedBillingMode)) {
+        const costSnapshotPaise = line.allocations.length
+          ? line.allocations.reduce((sum,a)=>sum + Math.round(a.unitCostPaise * a.quantity),0)
+          : deduction.costSnapshotPaise;
+        deductedEntries.push({ prod: line.product, clientItem: line.discount, qty: line.quantity, effBilledUnit,
+          deduction: { ...deduction, allocations: line.allocations, baseQuantity: line.baseQuantity, costSnapshotPaise } });
+      }
     }
 
     const summary = calculateBillingTotalsAndDiscounts({
@@ -432,6 +422,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       const entry = deductedEntries[idx];
       return computeAllocationsCostExclGst({
         allocations: entry.deduction.allocations,
+        batchCostLookup: new Map(entry.deduction.allocations.map(a=>[String(a.batchId), {gstPercent:a.gstPercent,purchaseRatePaise:a.purchaseRatePaise,taxBasis:a.taxBasis}])),
         gstPercent: sLine.gstPercent,
         taxClassificationStatus: entry.prod.taxClassificationStatus,
         fallbackUnitCostPaise: entry.prod.landedCostPerUnitPaise ?? entry.prod.purchaseRatePaise ?? 0,
@@ -451,6 +442,13 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       totalDiscountPaise: summary.discountTotalPaise,
     });
 
+    if (expectedPricingFingerprint && expectedPricingFingerprint !== draftFingerprint) {
+      throw new ErpError(409, 'BILL_PRICE_CHANGED', 'Batch, rate, tax or discount changed. Preview again and confirm the current bill.');
+    }
+    // Updated clients always confirm the exact server preview. Older clients cannot silently post versioned prices.
+    if (!expectedPricingFingerprint && summary.lines.some(l => l.product.pricingVersion && l.product.pricingVersion !== 'legacy-product-default')) {
+      throw new ErpError(409, 'BILL_PREVIEW_REQUIRED', 'Refresh the billing portal and confirm the batch-wise bill preview before posting.');
+    }
     let consumedApprovalDoc: any = null;
     let effectiveDiscountReason = discountReason ? String(discountReason).trim() : '';
 
@@ -562,6 +560,11 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         hsnCode: entry.prod.hsnCode,
         unit: entry.effBilledUnit,
         appliedRateMode: sLine.appliedRateMode,
+        saleLineId: String(new mongoose.Types.ObjectId()),
+        batchPriceVersion: entry.prod.pricingVersion,
+        taxClassificationSnapshot: entry.prod.taxClassificationStatus,
+        packageType: entry.prod.packageType,
+        packSize: entry.prod.packSize,
         mrpPerPackagePaise: sLine.mrpPerPackagePaise,
         mrpRateDiscountPercent: sLine.mrpRateDiscountPercent ?? undefined,
         approvedRatePaise: sLine.approvedRatePaise,
@@ -1216,7 +1219,7 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
 export async function createSaleReturn(params: {
   tenantId?: string;
   invoiceId: string;
-  items: Array<{ productId: string; quantity: number; condition?: 'resalable' | 'damaged' | 'expired'; batchId?: string }>;
+  items: Array<{ productId: string; saleLineId?: string; quantity: number; condition?: 'resalable' | 'damaged' | 'expired'; batchId?: string }>;
   refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI' | 'Bank';
   financialAccountId?: string;
   reason?: string;
@@ -1256,7 +1259,7 @@ export async function createSaleReturn(params: {
     const alreadyReturnedAmountsByProduct = new Map<string, { taxablePaise: number; gstPaise: number; totalPaise: number }>();
     for (const pr of priorReturns) {
       for (const it of pr.items || []) {
-        const pid = String(it.productId);
+        const pid = returnLineKey(resolveReturnInvoiceLine(invoice, it));
         alreadyReturnedByProduct.set(pid, (alreadyReturnedByProduct.get(pid) || 0) + Number(it.quantity || 0));
         const curAmt = alreadyReturnedAmountsByProduct.get(pid) || { taxablePaise: 0, gstPaise: 0, totalPaise: 0 };
         curAmt.taxablePaise += Number(it.taxableAdjustmentPaise || 0);
@@ -1280,7 +1283,7 @@ export async function createSaleReturn(params: {
         throw new ErpError(400, 'INVALID_RETURN_ITEM', 'Each return item must specify valid productId and positive quantity.');
       }
 
-      const invItem = invoice.items.find((i: any) => String(i.productId) === String(item.productId));
+      const invItem = resolveReturnInvoiceLine(invoice, item);
       if (!invItem) {
         throw new ErpError(400, 'PRODUCT_NOT_ON_INVOICE', `Product ${item.productId} is not present on invoice.`);
       }
@@ -1290,7 +1293,7 @@ export async function createSaleReturn(params: {
         throw new ErpError(422, 'PRODUCT_NOT_RETURNABLE', `Product "${prod.name}" is marked non-returnable.`);
       }
 
-      const pid = String(invItem.productId);
+      const pid = returnLineKey(invItem);
       const invQty = Number(invItem.quantity || 0);
       const previouslyReturned = alreadyReturnedByProduct.get(pid) || 0;
       const returnableQty = invQty - previouslyReturned;
@@ -1382,10 +1385,11 @@ export async function createSaleReturn(params: {
           : 0;
       const firstRestored = (restored as any)?.restoredSlices?.[0];
 
-      alreadyReturnedByProduct.set(String(invItem.productId), previouslyReturned + qty);
+      alreadyReturnedByProduct.set(pid, previouslyReturned + qty);
 
       returnItems.push({
         productId: invItem.productId,
+        saleLineId: invItem.saleLineId,
         productName: invItem.productName || prod?.name || 'Product',
         hsnCode: invItem.hsnCode || prod?.hsnCode,
         quantity: qty,

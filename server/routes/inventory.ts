@@ -53,11 +53,74 @@ import {
   reviewPhysicalStockVerification,
   submitPhysicalStockCount,
 } from '../services/stockLedgerService.js';
-import { sendErpError } from '../services/erpErrors.js';
+import { batchMrp, makeBatchSalePrice, productForBatch, safeBatchSellingDetails } from '../services/batchPricing.js';
+import { batchPriceListRow, renderBatchPriceList } from '../services/batchPriceList.js';
+import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { ErpError, sendErpError } from '../services/erpErrors.js';
 import { WhatsAppAlertSetting } from '../models/whatsapp.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+// Explicit staff-safe batch catalogue; same rows drive the screen and PDF.
+router.get('/batch-price-list', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    const category = String(req.query.category || 'All');
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const products = await Product.find((category === 'All' ? {} : { category }) as any).sort({ category: 1, name: 1 }).lean();
+    const batches = await Batch.find({ productId: { $in: products.map((p:any)=>p._id) } }).sort({ expiryDate: 1, createdAt: 1 }).lean();
+    const groups = new Map<string, any[]>();
+    for (const b of batches) { const k = String(b.productId); const g = groups.get(k) || []; g.push(b); groups.set(k,g); }
+    const rows = products.flatMap((p:any) => {
+      const list = groups.get(String(p._id)) || [null];
+      return list.map(b=>batchPriceListRow(p,b));
+    }).filter(r => (!search || [r.productName,r.code,r.company,r.batchNumber,r.manufacturerBatchNumber].some(v=>String(v || '').toLowerCase().includes(search))) &&
+      (req.query.inStock !== 'true' || (r.availableQuantity > 0 && r.stockStatus === 'active')));
+    if (req.query.format === 'pdf') {
+      const doc = renderBatchPriceList(rows, category);
+      res.setHeader('Content-Type','application/pdf');
+      res.setHeader('Content-Disposition','attachment; filename="kakatiya-batch-price-list.pdf"');
+      doc.pipe(res); doc.end(); return;
+    }
+    res.json(rows);
+  } catch (err) { sendErpError(res, err, '[inventory batch price list]'); }
+});
+
+router.put('/batches/:id/selling-price', requireAnyAdmin, requirePermission('products:pricing:manage'), requireFinancialAccess, async (req:any,res) => {
+  try {
+    const reason = String(req.body.reason || '').trim();
+    if (!reason) throw new ErpError(400,'REASON_REQUIRED','Enter a reason for approving or changing batch rates.');
+    const cashPaise = toPaiseOptional(req.body.cashRate);
+    const creditPaise = toPaiseOptional(req.body.creditRate);
+    if (creditPaise == null || cashPaise == null || creditPaise < cashPaise) throw new ErpError(400,'INVALID_BATCH_PRICE','Enter cash and credit rates; credit must be at least cash.');
+    const result = await withTransaction(async session => {
+      const b:any = await Batch.findById(req.params.id).session(session);
+      if (!b) throw new ErpError(404,'BATCH_NOT_FOUND','Batch not found.');
+      const prod:any = await Product.findById(b.productId).session(session);
+      if (!prod) throw new ErpError(404,'PRODUCT_NOT_FOUND','Product not found.');
+      const mrpPaise = batchMrp(b);
+      if (!mrpPaise) throw new ErpError(422,'MISSING_BATCH_MRP','Record the printed batch MRP in Edit Batch before approval.');
+      if ((req.body.expectedVersion || null) !== (b.salePrice?.version || null)) throw new ErpError(409,'PRICE_VERSION_CHANGED','Batch pricing changed. Reload and try again.');
+      const next = makeBatchSalePrice({mrpPaise,cashPaise,creditPaise,approvedBy:req.user.id,reason,source:'admin'});
+      const before = { ...safeBatchSellingDetails(prod,b), salePrice: b.salePrice?.toObject?.() || b.salePrice || null };
+      const candidate = productForBatch(prod,{...b.toObject(),salePrice:next});
+      const readiness = evaluateProductBillingReadiness(candidate);
+      if (!readiness.billingEligible) throw new ErpError(422,'INVALID_BATCH_CONFIGURATION',readiness.billingErrors.map((e:any)=>e.message).join(' '));
+      const factor = computeBaseUnitsPerPackage(prod);
+      const cost = Number(b.landedCostPaise ?? b.purchaseRatePaise ?? 0) * factor;
+      // Conservative cost warning; no automatic below-cost approval.
+      const costInclusive = b.taxBasis === 'exclusive' ? cost * (1+Number(b.gstPercent || 0)/100) : cost;
+      if (costInclusive > 0 && Math.min(cashPaise,creditPaise) < costInclusive && req.body.confirmBelowCost !== true)
+        throw new ErpError(422,'BELOW_BATCH_COST','Rate is below batch cost. Review and explicitly confirm below-cost selling.');
+      b.salePrice = next; b.salePricingRequired = false;
+      await b.save({session});
+      await logAudit({tenantId:req.user.tenantId || 'shop',action:'BATCH_SELLING_PRICE_UPDATE',userId:req.user.id,collection:'batches',documentId:b._id,
+        before,after:{...safeBatchSellingDetails(prod,b),salePrice:next},reason,session});
+      return {...serializeBatch(b,req.user.role),...safeBatchSellingDetails(prod,b)};
+    });
+    res.json(result);
+  } catch(err) { sendErpError(res,err,'[inventory batch selling price]'); }
+});
 
 // ── GET /batches — list/filter inventory batches (owned vs consignment) ─────
 
@@ -205,35 +268,9 @@ router.get('/batches/:id/history', requirePermission('products:view'), async (re
       .lean();
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
-    const safeLogs = logs.map((l: any) => {
-      if (isFinancial) return l;
-      if (l.action === 'BATCH_FINANCIAL_CORRECTION') {
-        return {
-          _id: l._id,
-          action: l.action,
-          createdAt: l.createdAt,
-          reason: l.reason,
-          restricted: true,
-          metadata: {
-            editedByName: l.metadata?.editedByName,
-            editedAt: l.metadata?.editedAt,
-          },
-        };
-      }
-      const stripCostKeys = (obj: any) => {
-        if (!obj || typeof obj !== 'object') return obj;
-        const c = { ...obj };
-        for (const k of ['purchaseRate', 'purchaseRatePaise', 'landedCost', 'landedCostPaise', 'unitCost', 'unitCostPaise', 'gstPaise', 'allocatedExpensePaise', 'supplierId']) {
-          delete c[k];
-        }
-        return c;
-      };
-      return {
-        ...l,
-        before: stripCostKeys(l.before),
-        after: stripCostKeys(l.after),
-      };
-    });
+    const safeLogs = logs.map((l:any) => isFinancial ? l : ({
+      _id:l._id, action:l.action, createdAt:l.createdAt, restricted:true,
+    }));
 
     res.json({ batchId, total: safeLogs.length, logs: safeLogs });
   } catch (err) {
@@ -281,7 +318,12 @@ router.post('/opening-stock', requireAnyAdmin, requirePermission('products:creat
             prod.baseStockUnit,
             prod.unitConversions
           );
-      const mrpPaise = toPaiseOptional(mrp) ?? prod.mrpPaise;
+      const mrpPaise = toPaiseOptional(mrp);
+      if (mrpPaise != null && mrpPaise <= 0) throw new ErpError(400,"INVALID_BATCH_MRP","Printed MRP must be positive.");
+      const gstPercent = isFinancial && req.body.gstPercent !== undefined && req.body.gstPercent !== "" ? Number(req.body.gstPercent) : undefined;
+      const purchaseDiscountPercent = isFinancial && req.body.purchaseDiscountPercent !== undefined && req.body.purchaseDiscountPercent !== "" ? Number(req.body.purchaseDiscountPercent) : undefined;
+      if (gstPercent != null && (!Number.isFinite(gstPercent) || gstPercent < 0 || gstPercent > 28)) throw new ErpError(400,"INVALID_GST","Invalid receipt GST.");
+      if (purchaseDiscountPercent != null && (!Number.isFinite(purchaseDiscountPercent) || purchaseDiscountPercent < 0 || purchaseDiscountPercent > 100)) throw new ErpError(400,"INVALID_PURCHASE_DISCOUNT","Invalid purchase discount.");
       const rawPurchasePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
       const purchaseRateBasis = req.body.rateBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package';
       const purchaseRatePaise =
@@ -302,6 +344,7 @@ router.post('/opening-stock', requireAnyAdmin, requirePermission('products:creat
         acceptedQtyBase: baseQty,
         purchaseRatePaise,
         landedCostPaise: purchaseRatePaise,
+        gstPercent, purchaseDiscountPercent, taxBasis: req.body.taxBasis === "exclusive" ? "exclusive" : "inclusive",
         referenceType: 'OpeningStock',
         referenceId: refId,
         reason: 'opening_stock',

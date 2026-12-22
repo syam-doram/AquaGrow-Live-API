@@ -103,7 +103,7 @@ function fmtIstDateTime(val?: any): string {
   );
 }
 
-function registerFonts(doc: PDFKit.PDFDocument) {
+export function registerFonts(doc: PDFKit.PDFDocument) {
   for (const [key, fontPath] of Object.entries(FONT_PATHS)) {
     if (!fs.existsSync(fontPath)) {
       throw new Error(`Missing required invoice PDF font asset (${key}): ${fontPath}`);
@@ -120,7 +120,7 @@ function pickFont(script: 'en' | 'te', bold: boolean): string {
   return bold ? 'NotoENBold' : 'NotoEN';
 }
 
-function drawMixedText(
+export function drawMixedText(
   doc: PDFKit.PDFDocument,
   rawText: string,
   x: number,

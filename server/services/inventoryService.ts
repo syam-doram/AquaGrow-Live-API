@@ -16,6 +16,7 @@ import { convertTaxBasisPaise, fromPaise, multiplyRatePaiseByQty, toPaiseOptiona
 import { computeNormalizedProductPricing } from '../utils/productReadiness.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
+import { receiptDefaultPrice, type BatchSalePrice } from './batchPricing.js';
 import { ErpError } from './erpErrors.js';
 import { recomputeProductProcurementSync } from './procurementSyncService.js';
 
@@ -34,6 +35,8 @@ export interface BatchCandidate {
   purchaseRatePaise?: number;
   purchaseRate?: number;
   gstPercent?: number;
+  taxBasis?: string;
+  mrpPaise?: number; mrp?: number; salePrice?: BatchSalePrice; salePricingRequired?: boolean;
   status: string;
 }
 
@@ -45,6 +48,8 @@ export interface BatchAllocationSlice {
   unitCostPaise: number;
   purchaseRatePaise?: number;
   gstPercent?: number;
+  taxBasis?: string;
+  mrpPaise?: number; mrp?: number; salePrice?: BatchSalePrice; salePricingRequired?: boolean;
 }
 
 export interface FefoPlanResult {
@@ -135,7 +140,8 @@ export function planFefoBatchAllocations(
       quantity: cleanTake,
       unitCostPaise: getBatchUnitCostPaise(batch),
       purchaseRatePaise: batch.purchaseRatePaise != null ? Number(batch.purchaseRatePaise) : undefined,
-      gstPercent: batch.gstPercent != null ? Number(batch.gstPercent) : undefined,
+      gstPercent: batch.gstPercent != null ? Number(batch.gstPercent) : undefined, taxBasis: batch.taxBasis,
+      mrpPaise: batch.mrpPaise, mrp: batch.mrp, salePrice: batch.salePrice, salePricingRequired: batch.salePricingRequired,
     });
     remaining = Math.round((remaining - cleanTake) * 1_000_000) / 1_000_000;
   }
@@ -497,7 +503,15 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     !goodsReceiptId &&
     !batch.goodsReceiptId &&
     String(batch.supplierId || '') === String(supplierId || '') &&
-    (batch.purchaseRatePaise ?? null) === (purchaseRatePaise ?? null);
+    (batch.purchaseRatePaise ?? null) === (purchaseRatePaise ?? null) &&
+    (batch.mrpPaise ?? null) === (mrpPaise ?? null) &&
+    (batch.gstPercent ?? null) === (gstPercent ?? null) &&
+    (batch.taxBasis ?? null) === (taxBasis ?? null) &&
+    (batch.purchaseDiscountPercent ?? null) === (purchaseDiscountPercent ?? null) &&
+    (batch.landedCostPaise ?? null) === (landedCostPaise ?? null) &&
+    String(batch.ownershipType || 'owned') === ownershipType &&
+    String(batch.expiryDate || '') === String(expDateObj || '') &&
+    String(batch.manufactureDate || '') === String(mfgDateObj || '');
 
   if (batch && !canSafelyMergeIntoExisting) {
     // Preserve immutable historical Batch snapshot: assign collision-safe unique internal batchNumber
@@ -558,6 +572,8 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     batch.status = isExpired ? 'expired' : 'active';
     await batch.save({ session });
   } else {
+    const costPerPackage = unitCostPaise * computeBaseUnitsPerPackage(product) * (taxBasis === "exclusive" ? 1+Number(gstPercent || 0)/100 : 1);
+    const salePrice = receiptDefaultPrice(product, mrpPaise, createdBy, costPerPackage);
     const [created] = await Batch.create(
       [
         {
@@ -576,6 +592,8 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
           receivedDate: new Date(),
           expiryDate: expDateObj,
           mrpPaise,
+          salePrice,
+          salePricingRequired: !salePrice,
           mrp: mrpPaise != null ? fromPaise(mrpPaise) : undefined,
           quantity: acceptedQtyBase,
           purchasedQuantity: acceptedQtyBase + (damagedQtyBase || 0) + (rejectedQtyBase || 0),

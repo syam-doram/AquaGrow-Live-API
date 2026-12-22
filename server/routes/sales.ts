@@ -784,6 +784,7 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
       payment,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       canOverrideDiscount: Boolean(req.userPermissions?.has('sales:discount:override')),
+      expectedPricingFingerprint: req.body.expectedPricingFingerprint,
       userRole: req.user?.role,
       createdBy: req.user.id,
     });

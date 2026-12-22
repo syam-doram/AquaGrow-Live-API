@@ -721,6 +721,11 @@ const BatchSchema = new mongoose.Schema({
   unitCost: { type: Number },                // purchase cost per base unit (₹)
   unitCostPaise: { type: Number, min: 0 },
   sellingRatePaise: { type: Number, min: 0 },
+  salePricingRequired: { type: Boolean },
+  salePrice: {
+    version: String, mrpPaise: Number, cashPaise: Number, creditPaise: Number,
+    effectiveAt: Date, approvedBy: String, reason: String, source: String,
+  },
   notes: { type: String, trim: true },
   lastModifiedBy: { type: String },
   lastModifiedAt: { type: Date },
@@ -801,6 +806,15 @@ const InvoiceSchema = new mongoose.Schema({
     hsnCode: { type: String },
     unit: { type: String },
     appliedRateMode: { type: String, enum: ['cash', 'credit'] },
+    saleLineId: String,
+    batchPriceVersion: String,
+    taxClassificationSnapshot: String,
+    originalTotalPaise: Number,
+    originalTaxablePaise: Number,
+    originalGstPaise: Number,
+    productDiscountMode: String,
+    productDiscountValue: Number,
+
     packageType: { type: String },
     packSize: { type: Number },
     mrpPerPackagePaise: { type: Number, min: 0 },

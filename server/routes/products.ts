@@ -1,3 +1,4 @@
+import { safeBatchSellingDetails } from '../services/batchPricing.js';
 /**
  * Products Route — Paise-synced catalog & transactional batch additions
  * Mounted at /api/products and /api/shop/products
@@ -295,11 +296,13 @@ router.get('/:id', requirePermission('products:view'), async (req, res) => {
 // ── GET /:id/batches — list batches for a product ─────────────────────────────
 router.get('/:id/batches', requirePermission('products:view'), async (req, res) => {
   try {
+    const product = await Product.findById(req.params.id).lean();
+    if (!product) return res.status(404).json({error:"Product not found"});
     const batches = await Batch.find({ productId: req.params.id })
       .populate('supplierId', 'name')
       .sort({ expiryDate: 1, createdAt: 1 });
 
-    res.json(serializeBatches(batches, req.user?.role));
+    res.json(batches.map(b=>({...serializeBatch(b,req.user?.role),...safeBatchSellingDetails(product,b)})));
   } catch (err) {
     sendErpError(res, err, '[products batches GET]');
   }

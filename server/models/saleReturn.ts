@@ -4,6 +4,7 @@ import mongoose from 'mongoose';
 const SaleReturnItemSchema = new mongoose.Schema(
   {
     productId:              { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
+    saleLineId:             { type: String },
     productName:            { type: String, required: true },
     hsnCode:                { type: String, trim: true },
     quantity:               { type: Number, required: true, min: 0.001 },
