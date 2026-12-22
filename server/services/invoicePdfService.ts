@@ -369,29 +369,26 @@ export async function generateInvoicePdfBuffer(
 
       y = boxStartY + cardHeight + 10;
 
-      // ── Items Table (matches latest Print / PDF layout: no MRP, no separate GST col, conditional Addl Disc) ──
+      // ── Items Table: only the MRP-based percentage is printed; MRP itself stays hidden. ──
       const receiptSummary: ReceiptDisplaySummary =
         contract.receiptSummary || computeReceiptDisplaySummary(inv, contract.discountSummary);
       const showAddlDiscCol = receiptSummary.hasAnyProductDiscount;
-
-      const cols = showAddlDiscCol
-        ? [
-            { key: 'idx', label: '#', x: pageLeft, w: 18, align: 'left' as const },
-            { key: 'product', label: 'Product / Batch', x: pageLeft + 20, w: 182, align: 'left' as const },
-            { key: 'hsn', label: 'HSN', x: pageLeft + 204, w: 56, align: 'left' as const },
-            { key: 'qty', label: 'Qty', x: pageLeft + 262, w: 56, align: 'right' as const },
-            { key: 'rate', label: 'Approved Rate', x: pageLeft + 320, w: 74, align: 'right' as const },
-            { key: 'disc', label: 'Addl Disc', x: pageLeft + 396, w: 58, align: 'right' as const },
-            { key: 'total', label: 'Total', x: pageLeft + 456, w: pageWidth - 456, align: 'right' as const },
-          ]
-        : [
-            { key: 'idx', label: '#', x: pageLeft, w: 18, align: 'left' as const },
-            { key: 'product', label: 'Product / Batch', x: pageLeft + 20, w: 222, align: 'left' as const },
-            { key: 'hsn', label: 'HSN', x: pageLeft + 244, w: 60, align: 'left' as const },
-            { key: 'qty', label: 'Qty', x: pageLeft + 306, w: 62, align: 'right' as const },
-            { key: 'rate', label: 'Approved Rate', x: pageLeft + 370, w: 78, align: 'right' as const },
-            { key: 'total', label: 'Total', x: pageLeft + 450, w: pageWidth - 450, align: 'right' as const },
-          ];
+      const columnSpecs = [
+        { key: 'idx', label: '#', w: 18, align: 'left' as const },
+        { key: 'product', label: 'Product / Batch', w: showAddlDiscCol ? 151 : 211, align: 'left' as const },
+        { key: 'hsn', label: 'HSN', w: 55, align: 'left' as const },
+        { key: 'qty', label: 'Qty', w: 45, align: 'right' as const },
+        { key: 'rate', label: 'Rate', w: 74, align: 'right' as const },
+        { key: 'mrpDisc', label: 'Disc %', w: 46, align: 'right' as const },
+        ...(showAddlDiscCol ? [{ key: 'disc', label: 'Addl Disc', w: 60, align: 'right' as const }] : []),
+      ];
+      let tableX = pageLeft;
+      const cols = columnSpecs.map(c => {
+        const column = { ...c, x: tableX };
+        tableX += c.w;
+        return column;
+      });
+      cols.push({ key: 'total', label: 'Total', x: tableX, w: pageLeft + pageWidth - tableX, align: 'right' });
       const colByKey = Object.fromEntries(cols.map((c) => [c.key, c])) as Record<string, (typeof cols)[number]>;
 
       const drawTableHeader = (hdrY: number) => {
@@ -494,6 +491,13 @@ export async function generateInvoicePdfBuffer(
           color: '#64748b',
         });
 
+        const mrpDiscount = lineEntry.mrpRateDiscountPercent;
+        drawMixedText(doc, mrpDiscount == null ? '—' : `${mrpDiscount}%`, colByKey.mrpDisc.x + 2, y + 3, {
+          width: colByKey.mrpDisc.w - 4,
+          align: 'right',
+          fontSize: 8,
+        });
+
         if (showAddlDiscCol && colByKey.disc) {
           drawMixedText(
             doc,
@@ -530,7 +534,7 @@ export async function generateInvoicePdfBuffer(
       // ── Notes (Left) & Totals Box (Right) — matches Print / PDF summary ────
       const taxableP = Number(inv.subtotalPaise ?? Math.round(Number(inv.subtotal || 0) * 100));
       const gstTotalP = Number(inv.gstTotalPaise ?? Math.round(Number(inv.gstTotal || 0) * 100));
-      const hasGst = gstTotalP > 0;
+      const showStatutoryTaxDetails = contract.documentType === 'TAX_INVOICE';
 
       const leftBlockW = 290;
       let notesEndY = y;
@@ -540,6 +544,18 @@ export async function generateInvoicePdfBuffer(
           fontSize: 7.8,
           color: '#b45309',
         });
+      }
+
+      // Tax invoices still retain their taxable value and tax amount; keep them out
+      // of the payable totals box. Retail invoices and bills of supply stay simple.
+      if (showStatutoryTaxDetails) {
+        notesEndY += drawMixedText(
+          doc,
+          `Taxable: ${fmtInrPaise(taxableP)} · GST: ${fmtInrPaise(gstTotalP)}`,
+          pageLeft,
+          notesEndY + 2,
+          { width: leftBlockW, fontSize: 7.8, color: '#475569' }
+        ) + 2;
       }
 
       const totW = 215;
@@ -554,26 +570,10 @@ export async function generateInvoicePdfBuffer(
       if (receiptSummary.billDiscountPaise > 0) {
         drawTotalRow('Subtotal', fmtInrPaise(receiptSummary.itemsSubtotalPaise));
         drawTotalRow('Discount', `-${fmtInrPaise(receiptSummary.billDiscountPaise)}`, { color: '#b45309' });
-        doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
-        ty += 5;
-        drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
-        if (hasGst) {
-          drawMixedText(
-            doc,
-            `Taxable: ${fmtInrPaise(taxableP)} · GST: ${fmtInrPaise(gstTotalP)}`,
-            totX,
-            ty,
-            { width: totW, align: 'right', fontSize: 7.4, color: '#64748b' }
-          );
-          ty += 12;
-        }
-      } else {
-        drawTotalRow('Taxable Value', fmtInrPaise(taxableP));
-        drawTotalRow('GST Total', fmtInrPaise(gstTotalP));
-        doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
-        ty += 5;
-        drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
       }
+      doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
+      ty += 5;
+      drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
 
       y = Math.max(notesEndY, ty) + 10;
 

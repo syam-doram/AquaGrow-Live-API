@@ -804,6 +804,7 @@ const InvoiceSchema = new mongoose.Schema({
     packageType: { type: String },
     packSize: { type: Number },
     mrpPerPackagePaise: { type: Number, min: 0 },
+    mrpRateDiscountPercent: { type: Number, min: 0, max: 100 },
     approvedRatePaise: { type: Number, min: 0 },
     sellingTaxBasis: { type: String, enum: ['inclusive', 'exclusive'] },
     gstInclusive: { type: Boolean },

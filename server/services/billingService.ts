@@ -563,6 +563,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         unit: entry.effBilledUnit,
         appliedRateMode: sLine.appliedRateMode,
         mrpPerPackagePaise: sLine.mrpPerPackagePaise,
+        mrpRateDiscountPercent: sLine.mrpRateDiscountPercent ?? undefined,
         approvedRatePaise: sLine.approvedRatePaise,
         sellingTaxBasis: sLine.sellingTaxBasis,
         gstInclusive: sLine.gstInclusive,

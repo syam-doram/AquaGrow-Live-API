@@ -45,6 +45,7 @@ export interface CalculatedBillingLine {
   baseQuantity: number;
   appliedRateMode: 'cash' | 'credit';
   mrpPerPackagePaise: number;
+  mrpRateDiscountPercent: number | null;
   approvedRatePaise: number;
   sellingTaxBasis: 'inclusive' | 'exclusive';
   gstInclusive: boolean;
@@ -80,6 +81,31 @@ export interface CalculatedBillingSummary {
   subtotalPaise: number;
   gstTotalPaise: number;
   totalAmountPaise: number;
+}
+
+/** Regular selling discount versus tax-inclusive MRP, before any additional discounts. */
+export function calculateMrpRateDiscountPercent(mrpPaise: unknown, inclusiveRatePaise: unknown): number | null {
+  if (mrpPaise == null || inclusiveRatePaise == null) return null;
+  const mrp = Number(mrpPaise);
+  const rate = Number(inclusiveRatePaise);
+  if (!Number.isFinite(mrp) || mrp <= 0 || !Number.isFinite(rate) || rate < 0) return null;
+  return Math.max(0, Math.round(((mrp - rate) / mrp) * 10000) / 100);
+}
+
+/** Historical receipts must never read today's product MRP/rates or pack size.
+ * For older sealed-pack invoices, derive the discount from their own original gross
+ * line total and quantity. Unknown legacy pricing units intentionally return null.
+ */
+export function resolveInvoiceMrpRateDiscountPercent(item: any): number | null {
+  if (item?.mrpRateDiscountPercent != null) {
+    const saved = Number(item.mrpRateDiscountPercent);
+    return Number.isFinite(saved) && saved >= 0 && saved <= 100 ? saved : null;
+  }
+  const qty = Number(item?.quantity);
+  const original = item?.originalTotalPaise ?? item?.grossAmountPaise;
+  if (!isPackageContainerUnit(item?.unit, item?.packageType) ||
+      !Number.isFinite(qty) || qty <= 0 || original == null) return null;
+  return calculateMrpRateDiscountPercent(item?.mrpPerPackagePaise, Number(original) / qty);
 }
 
 /** Normalize optional line-level additional discount ensuring strictly single mode (percent OR amount) & non-negative bounds. */
@@ -476,6 +502,16 @@ export function calculateBillingTotalsAndDiscounts(params: {
     gstTotalPaise += finalGstPaise;
     totalAmountPaise += finalTotalPaise;
 
+    // Compare like-for-like package amounts. Explicit base-unit rates need scaling;
+    // GST-exclusive selling rates must include GST before comparison to printed MRP.
+    const packageRatePaise = s.entry.product.pricingBasis === 'per_base_unit'
+      ? Math.round(s.resolved.pricingRatePaise * s.resolved.normPricing.baseUnitsPerPackage)
+      : s.resolved.pricingRatePaise;
+    const mrpRateDiscountPercent = calculateMrpRateDiscountPercent(
+      s.resolved.normPricing.mrpPerPackagePaise,
+      convertTaxBasisPaise(packageRatePaise, s.resolved.gstPercent, s.resolved.sellingTaxBasis, 'inclusive')
+    );
+
     return {
       productId: String(s.entry.product._id),
       product: s.entry.product,
@@ -485,6 +521,7 @@ export function calculateBillingTotalsAndDiscounts(params: {
       baseQuantity: s.entry.baseQuantity,
       appliedRateMode: billingMode,
       mrpPerPackagePaise: s.resolved.normPricing.mrpPerPackagePaise ?? 0,
+      mrpRateDiscountPercent,
       approvedRatePaise: s.resolved.pricingRatePaise,
       sellingTaxBasis: s.resolved.sellingTaxBasis,
       gstInclusive: s.resolved.gstInclusive,
@@ -671,6 +708,7 @@ export function computeAccountingInvoiceProfit(params: {
 
 export interface ReceiptDisplayLine {
   item: any;
+  mrpRateDiscountPercent: number | null;
   productDiscPaise: number;
   billAllocPaise: number;
   displayTotalPaise: number;
@@ -776,6 +814,7 @@ export function computeReceiptDisplaySummary(invoice: any, discountSummary?: any
 
     return {
       item: it,
+      mrpRateDiscountPercent: resolveInvoiceMrpRateDiscountPercent(it),
       productDiscPaise,
       billAllocPaise,
       displayTotalPaise,

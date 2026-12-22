@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
+import os from 'node:os';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import express from 'express';
@@ -29,6 +30,7 @@ import invoicesRouter from '../routes/invoices.js';
 import salesRouter from '../routes/sales.js';
 import whatsappRouter from '../routes/whatsapp.js';
 import { generateInvoicePdfBuffer } from '../services/invoicePdfService.js';
+import { calculateMrpRateDiscountPercent, resolveInvoiceMrpRateDiscountPercent } from '../services/billingPricingEngine.js';
 import { AuditLog } from '../utils/auditLog.js';
 import { signAccess } from '../utils/auth.js';
 
@@ -670,7 +672,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
     return { status: res.status, headers: res.headers, data };
   }
 
-  const samplesDir = 'C:\\Users\\syamk\\.gemini\\antigravity\\brain\\4d904b85-bfc1-4cf6-bb20-388ccc99a9bd\\scratch\\pdf-samples';
+  const samplesDir = process.env.INVOICE_PDF_SAMPLE_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'invoice-pdf-samples-'));
   fs.mkdirSync(samplesDir, { recursive: true });
 
   async function verifyThreeOutputs(params: {
@@ -723,7 +725,11 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
 
     // Universal layout guarantees across EVERY invoice PDF:
     assert.ok(dlText.includes(params.expectedTitle), `Expected title ${params.expectedTitle} in PDF`);
-    assert.ok(dlText.includes('Approved Rate'), 'Expected Approved Rate column header in PDF');
+    assert.ok(dlText.includes('Rate'), 'Expected Rate column header in PDF');
+    assert.ok(!dlText.includes('Approved Rate'), 'No Approved Rate label in customer PDF');
+    assert.ok(dlText.includes('Disc %'), 'Expected per-product selling discount percentage');
+    assert.ok(!dlText.includes('Taxable Value'), 'No Taxable Value summary row');
+    assert.ok(!dlText.includes('GST Total'), 'No GST Total summary row');
     assert.ok(!dlText.includes('MRP'), 'MRP column must be removed from PDF');
     assert.ok(!dlText.includes('HSN / GST BREAKUP'), 'Separate HSN / GST breakup block must be removed');
     assert.ok(!dlText.includes('CGST'), 'Separate CGST breakup must be removed');
@@ -744,11 +750,12 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       assert.ok(dlText.includes('Subtotal'));
       assert.ok(dlText.includes(fmtInrStr(params.expectedItemsSubtotalPaise)));
       assert.ok(dlText.includes(`-${fmtInrStr(params.expectedBillDiscountPaise)}`));
+    }
+    if (params.expectedTitle === 'TAX INVOICE') {
+      assert.ok(dlText.includes(`Taxable: ${fmtInrStr(params.expectedTaxablePaise)} · GST: ${fmtInrStr(params.expectedGstPaise)}`),
+        'Statutory tax invoice keeps its tax information outside the totals box');
     } else {
-      assert.ok(dlText.includes('Taxable Value'));
-      assert.ok(dlText.includes('GST Total'));
-      assert.ok(dlText.includes(fmtInrStr(params.expectedTaxablePaise)));
-      assert.ok(dlText.includes(fmtInrStr(params.expectedGstPaise)));
+      assert.ok(!dlText.includes('Taxable:'), 'Retail or bill of supply has no taxable/GST totals');
     }
     assert.ok(dlText.includes(fmtInrStr(params.expectedGrandTotalPaise)), 'Grand Total must appear in PDF');
 
@@ -782,7 +789,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 200000,
       expectedGstPaise: 36000,
       expectedGrandTotalPaise: 236000,
-      expectedSubstrings: ['36TESTZ9999K1Z5', '230990', '₹1,180.00', '18% Incl. GST', '₹2,360.00', '₹2,000.00', '₹360.00'],
+      expectedSubstrings: ['36TESTZ9999K1Z5', '230990', '₹1,180.00', '18% Incl. GST', '21.33%', '₹2,360.00', '₹2,000.00', '₹360.00'],
     });
 
     // 2. Product-Specific Discount Only (Inclusive GST)
@@ -806,7 +813,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 191525,
       expectedGstPaise: 34475,
       expectedGrandTotalPaise: 226000,
-      expectedSubstrings: ['18% Incl. GST', '-₹100.00', '₹2,260.00', '₹1,915.25', '₹344.75'],
+      expectedSubstrings: ['18% Incl. GST', '21.33%', '-₹100.00', '₹2,260.00', '₹1,915.25', '₹344.75'],
     });
 
     // 3. Overall Bill Discount ONLY across multi-slab lines (18% Incl. + 0% GST) -> Addl Disc column MUST be hidden!
@@ -897,7 +904,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 100000,
       expectedGstPaise: 18000,
       expectedGrandTotalPaise: 118000,
-      expectedSubstrings: ['300490', '₹1,000.00', '18% Excl. GST', '₹1,180.00', '₹180.00'],
+      expectedSubstrings: ['300490', '₹1,000.00', '18% Excl. GST', '26.25%', '₹1,180.00', '₹180.00'],
     });
 
     // 5b. Exclusive GST + Overall Bill Percentage Discount (10%)
@@ -941,7 +948,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 100000,
       expectedGstPaise: 0,
       expectedGrandTotalPaise: 100000,
-      expectedSubstrings: ['0% Incl. GST', '₹500.00', '₹1,000.00', '₹0.00'],
+      expectedSubstrings: ['0% Incl. GST', '28.57%', '₹500.00', '₹1,000.00'],
     });
 
     // 7. Credit (Appu) Sale (verifies Credit Selling Rate ₹1,280 vs Cash ₹1,180)
@@ -964,7 +971,7 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 108475,
       expectedGstPaise: 19525,
       expectedGrandTotalPaise: 128000,
-      expectedSubstrings: ['CREDIT / Credit', 'Paid: ₹0.00', 'Due: ₹1,280.00', '18% Incl. GST', '₹1,280.00', '₹1,084.75', '₹195.25'],
+      expectedSubstrings: ['CREDIT / Credit', 'Paid: ₹0.00', 'Due: ₹1,280.00', '18% Incl. GST', '14.67%', '₹1,280.00', '₹1,084.75', '₹195.25'],
     });
 
     // 8. Historical Invoice Immutability: Mutate product master prices & GST afterward -> historical invoice MUST NOT change
@@ -987,4 +994,16 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
     globalThis.fetch = originalFetch;
     process.env = envBackup;
   }
+});
+
+test('MRP discount uses historical selling amount and handles unavailable snapshots', () => {
+  assert.equal(calculateMrpRateDiscountPercent(174800, 131100), 25);
+  assert.equal(calculateMrpRateDiscountPercent(174800, 141588), 19);
+  assert.equal(calculateMrpRateDiscountPercent(100000, 100000), 0);
+  assert.equal(calculateMrpRateDiscountPercent(null, 100000), null);
+  assert.equal(resolveInvoiceMrpRateDiscountPercent({ mrpRateDiscountPercent: 0 }), 0);
+  assert.equal(resolveInvoiceMrpRateDiscountPercent({ mrpRateDiscountPercent: 19, productId: { mrp: 999 } }), 19);
+  assert.equal(resolveInvoiceMrpRateDiscountPercent({ unit: 'Bag', quantity: 2, mrpPerPackagePaise: 174800, originalTotalPaise: 262200 }), 25);
+  assert.equal(resolveInvoiceMrpRateDiscountPercent({ unit: 'kg', quantity: 1, mrpPerPackagePaise: 174800, originalTotalPaise: 131100 }), null);
+  assert.equal(resolveInvoiceMrpRateDiscountPercent({ unit: 'Bag', quantity: 1, productId: { mrpPaise: 174800 }, originalTotalPaise: 131100 }), null);
 });
