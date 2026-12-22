@@ -54,6 +54,7 @@ import {
   submitPhysicalStockCount,
 } from '../services/stockLedgerService.js';
 import { batchMrp, makeBatchSalePrice, productForBatch, safeBatchSellingDetails } from '../services/batchPricing.js';
+import { buildPendingBatchPriceApprovals } from '../services/batchApprovalNotifications.js';
 import { batchPriceListRow, renderBatchPriceList } from '../services/batchPriceList.js';
 import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
 import { ErpError, sendErpError } from '../services/erpErrors.js';
@@ -84,6 +85,26 @@ router.get('/batch-price-list', requirePermission('products:view'), async (req: 
     }
     res.json(rows);
   } catch (err) { sendErpError(res, err, '[inventory batch price list]'); }
+});
+
+// Open work queue for the ERP notification bell. Read-only and scoped to the authenticated tenant.
+router.get('/batch-price-approvals', requireAnyAdmin, requirePermission('products:view'), requirePermission('products:pricing:manage'), requireFinancialAccess, async (req: any, res) => {
+  try {
+    const tenantId = req.user.tenantId || 'shop';
+    const tenantFilter: any = tenantId === 'shop' ? { tenantId: { $in: ['shop', null] } } : { tenantId };
+    const batches = await Batch.find({
+      ...tenantFilter, status: 'active',
+      $and: [
+        { $or: [{ availableQuantity: { $gt: 0 } }, { availableQuantity: null, quantity: { $gt: 0 } }] },
+        { $or: [{ expiryDate: { $gt: new Date() } }, { expiryDate: null }] },
+      ],
+    }).lean();
+    const productIds = [...new Set(batches.map(b => String(b.productId)))];
+    const products = await Product.find({ ...tenantFilter, _id: { $in: productIds }, isActive: { $ne: false } }).lean();
+    const items = buildPendingBatchPriceApprovals(products, batches);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.json({ count: items.length, items });
+  } catch (err) { sendErpError(res, err, '[inventory batch price approvals]'); }
 });
 
 router.put('/batches/:id/selling-price', requireAnyAdmin, requirePermission('products:pricing:manage'), requireFinancialAccess, async (req:any,res) => {
