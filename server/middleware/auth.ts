@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import rateLimit from 'express-rate-limit';
 import mongoose from 'mongoose';
 import { verifyAccessToken } from '../utils/auth.js';
+import { enforceErpSession, erpSecurityEnabled } from '../services/erpLoginSecurity.js';
 import { AdminUser as AdminUserMongo, Subscription as SubscriptionMongo, User as UserMongo } from '../db.js';
 import { AdminUser as StaffUserMongo } from '../models/adminUser.js';
 import { ShopRole, DEFAULT_ROLE_PERMISSIONS } from '../models/role.js';
@@ -110,6 +111,11 @@ export const authenticate = async (req: any, res: any, next: any) => {
   try {
     const payload: any = verifyAccessToken(rawToken);
     req.user = { ...payload };
+    const isPortalClaim = payload.col === 'admin' || payload.col === 'staff';
+    const securedPortal = (isPortalClaim && Boolean(payload.sid)) || (erpSecurityEnabled() && (isPortalClaim || isAdminRole(payload.role) || isShopStaffRole(payload.role)));
+    if (securedPortal && (!isPortalClaim || !payload.sid || mongoose.connection.readyState !== 1 || !mongoose.Types.ObjectId.isValid(payload.id))) {
+      return res.status(401).json({ error: 'Secure session expired. Sign in again.' });
+    }
 
     // Derive tenantId strictly from verified token claims (never trust req.body/req.query)
     if (payload.shopId) req.user.tenantId = payload.shopId;
@@ -123,11 +129,12 @@ export const authenticate = async (req: any, res: any, next: any) => {
 
     if (payload.id && mongoose.Types.ObjectId.isValid(payload.id)) {
       if (payload.col === 'staff' && canQueryStaff) {
-        const staff = await StaffUserMongo.findById(payload.id).select('active role name email tenantId permissions').lean() as any;
+        const staff = await StaffUserMongo.findById(payload.id).select('active role name email tenantId permissions password phoneNumber').lean() as any;
         if (!staff) {
-          if (dbOnline) return res.status(403).json({ error: 'Staff account is deactivated or missing.' });
+          if (dbOnline) return res.status(securedPortal ? 401 : 403).json({ error: 'Staff account is deactivated or missing.' });
         } else {
-          if (!staff.active) return res.status(403).json({ error: 'Staff account is deactivated or missing.' });
+          if (!staff.active) return res.status(securedPortal ? 401 : 403).json({ error: 'Staff account is deactivated or missing.' });
+          if (securedPortal && !await enforceErpSession(payload, staff, req, res)) return res.status(401).json({ error: 'Session expired. Sign in again.' });
           req.user.role = staff.role;
           if (staff.name) req.user.name = staff.name;
           if (staff.email) req.user.email = staff.email;
@@ -135,11 +142,12 @@ export const authenticate = async (req: any, res: any, next: any) => {
           req.user.permissions = staff.permissions;
         }
       } else if (payload.col === 'admin' && canQueryAdmin) {
-        const admin = await AdminUserMongo.findById(payload.id).select('isActive role name email permissions').lean() as any;
+        const admin = await AdminUserMongo.findById(payload.id).select('isActive role name email permissions password phoneNumber').lean() as any;
         if (!admin) {
-          if (dbOnline) return res.status(403).json({ error: 'Admin account is disabled or missing.' });
+          if (dbOnline) return res.status(securedPortal ? 401 : 403).json({ error: 'Admin account is disabled or missing.' });
         } else {
-          if (!admin.isActive) return res.status(403).json({ error: 'Admin account is disabled or missing.' });
+          if (!admin.isActive) return res.status(securedPortal ? 401 : 403).json({ error: 'Admin account is disabled or missing.' });
+          if (securedPortal && !await enforceErpSession(payload, admin, req, res)) return res.status(401).json({ error: 'Session expired. Sign in again.' });
           req.user.role = admin.role;
           if (admin.name) req.user.name = admin.name;
           if (admin.email) req.user.email = admin.email;

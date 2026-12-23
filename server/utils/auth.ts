@@ -37,10 +37,10 @@ export const REFRESH_EXPIRES_IN = process.env.REFRESH_EXPIRES_IN || '7d';
 export const JWT_ISSUER = process.env.JWT_ISSUER || 'aquagrow-core-api';
 export const JWT_AUDIENCE = process.env.JWT_AUDIENCE || 'aquagrow-clients';
 
-export const signAccess = (payload: Record<string, any>): string =>
+export const signAccess = (payload: Record<string, any>, expiresIn = JWT_EXPIRES_IN): string =>
   jwt.sign(payload, getJwtSecret(), {
     algorithm: 'HS256',
-    expiresIn: JWT_EXPIRES_IN,
+    expiresIn,
     issuer: JWT_ISSUER,
     audience: JWT_AUDIENCE,
   } as jwt.SignOptions);

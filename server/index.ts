@@ -99,6 +99,7 @@ app.use(cors({
     callback(new Error(`CORS blocked: ${origin}`));
   },
   credentials: true,
+  exposedHeaders: ['X-ERP-Session-Expires-At', 'X-Total-Count', 'Content-Disposition'],
 }));
 
 // Both API versions use the same handlers, authentication, and database models.
@@ -2605,6 +2606,9 @@ if (process.env.NODE_ENV !== 'test') {
     throw new Error('MONGODB_URI is required');
   }
   assertAuthConfig();
+  if (process.env.ERP_REQUIRE_FIREBASE_OTP === 'true' && !getApps().length) {
+    throw new Error('Firebase Admin SDK must initialize before ERP OTP can be enabled.');
+  }
   if (process.env.NODE_ENV === 'production') {
     for (const key of ['JWT_SECRET', 'REFRESH_TOKEN_SECRET', 'FACTORY_KEY']) {
       if (!process.env[key]?.trim()) throw new Error(`${key} is required in production`);

@@ -7,6 +7,7 @@ import { signAccess, signRefresh, saveRefreshToken, verifyRefreshToken } from '.
 import { isProviderDbReady, ProviderProfile } from '../providerDb.js';
 import { sendOtp as fast2smsSend, verifyOtp as fast2smsVerify } from '../utils/fast2sms.js';
 import { isAdminRole } from '../middleware/auth.js';
+import { beginErpOtp, erpSecurityEnabled, revokeErpSession } from '../services/erpLoginSecurity.js';
 
 const normalizePhone = (p: string) => p ? p.replace(/\D/g, '').slice(-10) : '';
 
@@ -145,6 +146,8 @@ export const login = async (req: any, res: any) => {
       if (!passwordValid)
         return res.status(401).json({ error: 'Incorrect password. Please try again.' });
 
+      if (erpSecurityEnabled()) return await beginErpOtp(adminUser, 'admin', res);
+
       // Update last login timestamp
       await AdminUserMongo.findByIdAndUpdate(adminUser._id, { lastLogin: new Date() });
 
@@ -206,6 +209,9 @@ export const refreshToken = async (req: any, res: any) => {
 
   try {
     const p = verifyRefreshToken(refresh_token) as any;
+    if (erpSecurityEnabled() && (p.col === 'admin' || p.col === 'staff')) {
+      return res.status(401).json({ error: 'Secure session expired. Sign in with OTP again.' });
+    }
 
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
 
@@ -259,11 +265,13 @@ export const refreshToken = async (req: any, res: any) => {
 export const logout = async (req: any, res: any) => {
   const token = req.body?.refresh_token;
   try {
+    if (req.user?.sid) await revokeErpSession(req.user);
     if (mongoose.connection.readyState === 1 && token) {
       await RefreshToken.deleteMany({ token });
     }
   } catch (e: any) {
     console.warn('[Logout Error]', e.message);
+    if (req.user?.sid) return res.status(503).json({ error: 'Unable to revoke session. Retry logout.' });
   }
   res.json({ message: 'Logged out successfully' });
 };

@@ -1,0 +1,156 @@
+import mongoose from 'mongoose';
+import { createHash, randomUUID } from 'node:crypto';
+import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
+import { AdminUser as Admin } from '../db.js';
+import { AdminUser as Staff } from '../models/adminUser.js';
+import { isAdminRole, resolveRolePermissions } from '../middleware/auth.js';
+import { ROLES } from '../constants/roles.js';
+import { signAccess } from '../utils/auth.js';
+
+export const ERP_IDLE_MS = 2 * 60 * 60 * 1000;
+export const ERP_ABSOLUTE_MS = 12 * 60 * 60 * 1000;
+export const ERP_CHALLENGE_MS = 5 * 60 * 1000;
+export const erpSecurityEnabled = () => process.env.ERP_REQUIRE_FIREBASE_OTP === 'true';
+type Portal = 'admin' | 'staff';
+const staffRoles = new Set<string>([ROLES.STOCK_STAFF, ROLES.BILLING_STAFF, ROLES.SHOP_MANAGER,
+  ROLES.OWNER, ROLES.INVENTORY_ADMIN, ROLES.SALES_ADMIN, ROLES.FINANCE_ADMIN,
+  ROLES.OPERATIONS_ADMIN, ROLES.SUPPORT_ADMIN, ROLES.HR_ADMIN, ROLES.TECHNICAL_ADMIN]);
+export const isStaffPortalRole = (role: string) => staffRoles.has(role);
+
+const schema = (fields: any, collection: string) => new mongoose.Schema(fields, { collection, versionKey: false });
+const ChallengeSchema = schema({
+  _id: String, userId: String, portal: String, phone: String, credential: String,
+  issuedAt: Date, expiresAt: Date, consumedAt: Date, attempts: { type: Number, default: 0 },
+}, 'erpLoginChallenges');
+ChallengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+const ProofSchema = schema({ _id: String, expiresAt: Date }, 'erpLoginProofs');
+ProofSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+const SessionSchema = schema({
+  _id: String, userId: String, portal: String, credential: String,
+  idleExpiresAt: Date, expiresAt: Date, revokedAt: Date,
+}, 'erpLoginSessions');
+SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
+export const ErpLoginChallenge = mongoose.models.ErpLoginChallenge || mongoose.model('ErpLoginChallenge', ChallengeSchema);
+export const ErpLoginProof = mongoose.models.ErpLoginProof || mongoose.model('ErpLoginProof', ProofSchema);
+export const ErpLoginSession = mongoose.models.ErpLoginSession || mongoose.model('ErpLoginSession', SessionSchema);
+
+export function canonicalIndianPhone(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim().replace(/[\s()-]/g, '');
+  const national = raw.startsWith('+91') ? raw.slice(3) : raw.startsWith('91') && raw.length === 12 ? raw.slice(2) : raw;
+  return /^[6-9]\d{9}$/.test(national) ? '+91' + national : null;
+}
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+export const accountCredential = (account: any) => digest(JSON.stringify([String(account.password || ''), canonicalIndianPhone(account.phoneNumber)]));
+const validPortalAccount = (account: any, portal: Portal) => Boolean(account && (portal === 'admin'
+  ? account.isActive && isAdminRole(account.role)
+  : account.active && isStaffPortalRole(account.role)));
+
+/** Called only after the existing password and account checks succeed. */
+export async function beginErpOtp(account: any, portal: Portal, res: any) {
+  if (!validPortalAccount(account, portal)) return res.status(403).json({ error: 'Account cannot sign in to this portal.' });
+  const phone = canonicalIndianPhone(account.phoneNumber);
+  if (!phone) return res.status(409).json({ error: 'Registered Indian mobile number required. Contact the owner.' });
+  const now = new Date();
+  const id = randomUUID();
+  await ErpLoginChallenge.create({ _id: id, userId: String(account._id), portal, phone,
+    credential: accountCredential(account), issuedAt: now, expiresAt: new Date(now.getTime() + ERP_CHALLENGE_MS) });
+  return res.set('Cache-Control', 'no-store').json({ otp_required: true, challenge_id: id, phone_number: phone,
+    challenge_expires_at: new Date(now.getTime() + ERP_CHALLENGE_MS).toISOString() });
+}
+
+/** Require a real, newly authenticated phone proof, not a refreshed/cached ID token. */
+export function validFirebaseProof(proof: Partial<DecodedIdToken>, challenge: any, now: Date): boolean {
+  const authTime = Number(proof.auth_time);
+  return Boolean(proof.uid && proof.firebase?.sign_in_provider === 'phone' &&
+    canonicalIndianPhone(proof.phone_number) === challenge.phone &&
+    Number.isInteger(authTime) && authTime >= Math.ceil(new Date(challenge.issuedAt).getTime() / 1000) &&
+    authTime <= Math.floor(now.getTime() / 1000) + 5 && now.getTime() - authTime * 1000 <= ERP_CHALLENGE_MS);
+}
+
+export const completeErpOtp = async (req: any, res: any) => {
+  if (!erpSecurityEnabled()) return res.status(404).json({ error: 'ERP OTP is not enabled.' });
+  const { challenge_id, firebase_token } = req.body || {};
+  if (typeof challenge_id !== 'string' || typeof firebase_token !== 'string' ||
+    !/^[a-f0-9-]{36}$/.test(challenge_id) || firebase_token.length > 12_000) {
+    return res.status(400).json({ error: 'Invalid OTP verification request.' });
+  }
+  if (mongoose.connection.readyState !== 1) return res.status(503).json({ error: 'Database unavailable.' });
+  try {
+    const now = new Date();
+    // Limit server-side attempts even for simultaneous requests.
+    const challenge: any = await ErpLoginChallenge.findOneAndUpdate({
+      _id: challenge_id, expiresAt: { $gt: now }, consumedAt: { $exists: false }, attempts: { $lt: 5 },
+    }, { $inc: { attempts: 1 } }, { new: true }).lean();
+    if (!challenge) return res.status(401).json({ error: 'OTP challenge expired or used. Sign in again.' });
+    let proof: DecodedIdToken;
+    try { proof = await getAuth().verifyIdToken(firebase_token, true); }
+    catch { return res.status(401).json({ error: 'Firebase phone verification failed. Sign in again.' }); }
+    if (!validFirebaseProof(proof, challenge, new Date())) return res.status(401).json({ error: 'OTP does not match this login or is not fresh.' });
+    const portal = challenge.portal as Portal;
+    if (portal !== 'admin' && portal !== 'staff') return res.status(401).json({ error: 'Invalid login challenge.' });
+    const account: any = portal === 'admin' ? await Admin.findById(challenge.userId) : await Staff.findById(challenge.userId);
+    if (!validPortalAccount(account, portal) || accountCredential(account) !== challenge.credential)
+      return res.status(401).json({ error: 'Account details changed. Sign in again.' });
+    // _id is unique even when production auto-index creation is disabled.
+    const proofId = digest(JSON.stringify([proof.uid, proof.auth_time]));
+    try {
+      await ErpLoginProof.create({ _id: proofId, expiresAt: new Date(Date.now() + ERP_CHALLENGE_MS * 2) });
+    } catch (e: any) {
+      if (e?.code === 11000) return res.status(401).json({ error: 'OTP already used. Sign in again.' });
+      throw e;
+    }
+    const used = await ErpLoginChallenge.updateOne({ _id: challenge_id, consumedAt: { $exists: false },
+      expiresAt: { $gt: new Date() } }, { $set: { consumedAt: new Date() } });
+    if (used.modifiedCount !== 1) return res.status(401).json({ error: 'OTP challenge expired or used.' });
+    const sid = randomUUID(), issued = Date.now();
+    const idleExpiresAt = new Date(issued + ERP_IDLE_MS);
+    const expiresAt = new Date(issued + ERP_ABSOLUTE_MS);
+    const id = String(account._id);
+    await ErpLoginSession.create({ _id: sid, userId: id, portal, credential: accountCredential(account), idleExpiresAt, expiresAt });
+    const access = signAccess({ id, role: account.role, col: portal, sid,
+      ...(portal === 'staff' ? { tenantId: account.tenantId } : { subscriptionStatus: 'n/a' }) }, '12h');
+    if (portal === 'admin') await Admin.updateOne({ _id: id }, { $set: { lastLogin: new Date() } });
+    const safe = account.toObject(); delete safe.password;
+    const user = portal === 'staff' ? { ...safe, permissions: Array.from(await resolveRolePermissions(account.role, account.permissions)) } : safe;
+    return res.set('Cache-Control', 'no-store').json({ user, access_token: access, session_expires_at: idleExpiresAt.toISOString() });
+  } catch {
+    return res.status(503).json({ error: 'Secure login temporarily unavailable. Try again.' });
+  }
+};
+
+export function sessionQuery(payload: any, credential: string, now: Date) {
+  return { _id: payload.sid, userId: String(payload.id), portal: payload.col, credential,
+    revokedAt: { $exists: false }, idleExpiresAt: { $gt: now }, expiresAt: { $gt: now } };
+}
+export function shouldTouchErpSession(req: any): boolean {
+  // Browser API adapters mark activity only after trusted user input. GET polling/refresh
+  // without that header does not extend idle time. Mutations are meaningful requests.
+  const path = String(req.originalUrl || '').split('?')[0];
+  if (path.endsWith('/auth/logout') || path.endsWith('/auth/refresh') || path.endsWith('/batch-price-approvals')) return false;
+  return req.get?.('X-ERP-Activity') === '1' || !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method).toUpperCase());
+}
+export async function enforceErpSession(payload: any, account: any, req: any, res: any): Promise<boolean> {
+  if (!payload.sid || typeof payload.sid !== 'string' || mongoose.connection.readyState !== 1) return false;
+  const now = new Date();
+  const query = sessionQuery(payload, accountCredential(account), now);
+  const session: any = await ErpLoginSession.findOne(query).lean();
+  if (!session) return false;
+  let idle = new Date(session.idleExpiresAt);
+  if (shouldTouchErpSession(req)) {
+    const nextIdle = new Date(Math.min(now.getTime() + ERP_IDLE_MS, new Date(session.expiresAt).getTime()));
+    const updated: any = await ErpLoginSession.findOneAndUpdate(query, { $max: { idleExpiresAt: nextIdle } }, { new: true }).lean();
+    if (!updated) return false;
+    idle = new Date(updated.idleExpiresAt);
+  }
+  res.set('X-ERP-Session-Expires-At', idle.toISOString());
+  res.set('Cache-Control', 'no-store');
+  return true;
+}
+
+export async function revokeErpSession(payload: any) {
+  if (typeof payload?.sid === 'string') await ErpLoginSession.updateOne({
+    _id: payload.sid, userId: String(payload.id), portal: payload.col,
+  }, { $set: { revokedAt: new Date() } });
+}

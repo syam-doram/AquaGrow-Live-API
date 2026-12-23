@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import { ROLES } from '../constants/roles.js';
 import { resolveRolePermissions } from '../middleware/auth.js';
 import { signAccess, signRefresh, saveRefreshToken } from '../utils/auth.js';
+import { beginErpOtp, canonicalIndianPhone, erpSecurityEnabled } from '../services/erpLoginSecurity.js';
 
 // Helper to hash passwords
 const hashPassword = async (plain: string) => {
@@ -43,6 +44,8 @@ export const staffLogin = async (req: any, res: any) => {
     if (!staffRoles.includes(user.role as any))
       return res.status(403).json({ error: 'Access denied for this portal' });
 
+    if (erpSecurityEnabled()) return await beginErpOtp(user, 'staff', res);
+
     const id = user._id.toString();
     const access = signAccess({ id, role: user.role, tenantId: user.tenantId, col: 'staff' });
     const refresh = signRefresh({ id, col: 'staff' });
@@ -77,7 +80,7 @@ export const getStaffMe = async (req: any, res: any) => {
 /** Create a new shop staff user – owner/admin only */
 export const createStaff = async (req: any, res: any) => {
   try {
-    const { name, email, password, role, tenantId, active } = req.body;
+    const { name, email, password, role, tenantId, active, phoneNumber } = req.body;
     if (!name || !email || !password || !role)
       return res.status(400).json({ error: 'name, email, password, role are required' });
     if (!Object.values(ROLES).includes(role as any))
@@ -89,11 +92,14 @@ export const createStaff = async (req: any, res: any) => {
     const existing = await AdminUser.findOne({ email: email.toLowerCase().trim() });
     if (existing) return res.status(409).json({ error: 'Email already in use' });
 
+    const phone = canonicalIndianPhone(phoneNumber);
+    if ((phoneNumber || erpSecurityEnabled()) && !phone) return res.status(400).json({ error: 'Valid registered Indian mobile number required.' });
     const hashed = await hashPassword(password);
     const newUser = await AdminUser.create({
       name,
       email: email.toLowerCase().trim(),
       password: hashed,
+      ...(phone ? { phoneNumber: phone.slice(3) } : {}),
       role,
       tenantId,
       active: active ?? true,
@@ -142,7 +148,7 @@ export const updateStaff = async (req: any, res: any) => {
       return res.status(403).json({ error: 'Only owner or super_admin can modify owner or financial admin accounts' });
     }
 
-    const { name, email, role, tenantId, active, password } = req.body;
+    const { name, email, role, tenantId, active, password, phoneNumber } = req.body;
     const updates: Record<string, any> = {};
 
     if (name !== undefined) {
@@ -153,6 +159,13 @@ export const updateStaff = async (req: any, res: any) => {
       const normalized = String(email).toLowerCase().trim();
       if (!normalized) return res.status(400).json({ error: 'email cannot be empty' });
       updates.email = normalized;
+    }
+    if (phoneNumber !== undefined) {
+      const phone = canonicalIndianPhone(phoneNumber);
+      if (!phone) return res.status(400).json({ error: 'Valid registered Indian mobile number required.' });
+      if (phone !== canonicalIndianPhone(before.phoneNumber) && !TOP_AUTHORITY_CALLERS.has(req.user?.role))
+        return res.status(403).json({ error: 'Only owner or super admin can change the OTP mobile number.' });
+      updates.phoneNumber = phone.slice(3);
     }
     if (role !== undefined) {
       const allowedStaffModelRoles = [
