@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { canStaffUpdatePo, type PoCostAmounts } from '../utils/poCostReport.js';
 import mongoose from 'mongoose';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
@@ -1755,10 +1757,10 @@ export async function addPurchaseOrderExpense(params: {
   attachmentUrl?: string;
   idempotencyKey?: string;
   createdBy: string;
-}) {
+}, outerSession?: mongoose.ClientSession) {
   const cleanKey = params.idempotencyKey ? String(params.idempotencyKey).trim() : undefined;
 
-  return withTransaction(async (session) => {
+  const execute = async (session: mongoose.ClientSession) => {
     if (cleanKey) {
       const existing: any = await PurchaseExpense.findOne({ idempotencyKey: cleanKey }).session(session);
       if (existing) return { expense: existing, _idempotent: true };
@@ -1920,7 +1922,8 @@ export async function addPurchaseOrderExpense(params: {
     });
 
     return { expense, _idempotent: false };
-  });
+  };
+  return outerSession ? execute(outerSession) : withTransaction(execute);
 }
 
 /**
@@ -2132,6 +2135,10 @@ export async function upsertPurchaseShipmentLogistics(params: {
   unloadedAt?: string | Date;
   notes?: string;
   actedBy: string;
+  staffReceiving?: boolean;
+  staffCostAmounts?: PoCostAmounts;
+  staffCostNotes?: string;
+  expectedCostRevision?: string;
 }) {
   const { tenantId = 'shop', purchaseOrderId, shipmentId, actedBy } = params;
   const targetStage = params.logisticsStatus;
@@ -2146,6 +2153,9 @@ export async function upsertPurchaseShipmentLogistics(params: {
   return withTransaction(async (session) => {
     const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+    if (params.staffReceiving && (String(po.tenantId || 'shop') !== tenantId || !canStaffUpdatePo(normalizePoStatus(po.status)))) {
+      throw new ErpError(409, 'PO_NOT_OPEN_FOR_RECEIVING', 'This PO is not available for receiving.');
+    }
     if (normalizePoStatus(po.status) === 'CANCELLED') {
       throw new ErpError(409, 'PO_CANCELLED', 'Cannot update logistics on a cancelled Purchase Order');
     }
@@ -2155,6 +2165,17 @@ export async function upsertPurchaseShipmentLogistics(params: {
       : await PurchaseShipment.findOne({ purchaseOrderId: po._id, logisticsStatus: { $ne: 'grn_completed' } })
           .sort({ createdAt: -1 })
           .session(session);
+
+    if (params.staffReceiving && ((shipment && String(shipment.tenantId || 'shop') !== tenantId) || (shipmentId && (!shipment || shipment.logisticsStatus === 'grn_completed')))) {
+      throw new ErpError(409, 'SHIPMENT_NOT_OPEN', 'Shipment is not open for receiving on this PO. Refresh the page.');
+    }
+    const report = shipment?.staffCostReport;
+    if (params.staffCostAmounts) {
+      if (report?.status === 'RECORDED') throw new ErpError(409, 'COST_REPORT_RECORDED', 'These costs have already been recorded. Contact Admin.');
+      if (String(report?.revision || '') !== String(params.expectedCostRevision || '')) {
+        throw new ErpError(409, 'STALE_COST_REPORT', 'Cost report has changed. Refresh before editing.');
+      }
+    }
 
     const now = new Date();
     const nextStage: LogisticsStage = targetStage || shipment?.logisticsStatus || 'awaiting_loading';
@@ -2222,6 +2243,15 @@ export async function upsertPurchaseShipmentLogistics(params: {
         shipment.statusHistory.push({ status: targetStage, eventAt: now, updatedBy: actedBy, notes: params.notes?.trim() });
       }
       shipment.updatedBy = actedBy;
+      await shipment.save({ session });
+    }
+
+    if (params.staffCostAmounts) {
+      shipment.staffCostReport = {
+        revision: randomUUID(), amountsPaise: params.staffCostAmounts,
+        status: 'PENDING_REVIEW', reportedBy: actedBy, reportedAt: now,
+        notes: params.staffCostNotes,
+      };
       await shipment.save({ session });
     }
 

@@ -91,10 +91,13 @@ export async function getStockInwardBootstrap(params: { userRole?: string }) {
 export async function getPendingPurchaseOrdersForInward(params: {
   supplierId?: string;
   userRole?: string;
+  history?: boolean;
+  tenantId?: string;
 }) {
   const filter: any = {
-    status: { $in: PENDING_PO_STATUSES },
+    status: { $in: params.history ? ['RECEIVED', 'CLOSED', 'CANCELLED', 'received', 'closed', 'cancelled'] : PENDING_PO_STATUSES },
   };
+  if (params.tenantId) filter.tenantId = params.tenantId;
   if (params.supplierId && mongoose.Types.ObjectId.isValid(params.supplierId)) {
     filter.supplierId = params.supplierId;
   }
@@ -110,6 +113,7 @@ export async function getPendingPurchaseOrdersForInward(params: {
       .sort({ orderDate: -1, createdAt: -1 })
       .lean(),
     SupplierPurchaseInvoice.find({
+      ...(params.tenantId ? { tenantId: params.tenantId } : {}),
       reviewStatus: { $in: ['PENDING_REVIEW', 'DISCREPANCY_REVIEW', 'RESOLVED_READY_TO_POST'] },
     })
       .select('purchaseOrderId items')
@@ -298,7 +302,7 @@ export async function submitSupplierPurchaseInvoice(params: {
     }
 
     const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
-    if (!po) {
+    if (!po || String(po.tenantId || 'shop') !== tenantId) {
       throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
     }
     if (String(po.supplierId) !== String(supplier._id)) {

@@ -23,6 +23,26 @@ const ShipmentStatusEventSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Staff-reported costs are operational evidence, not posted expenses.
+const StaffCostReportSchema = new mongoose.Schema({
+  revision: { type: String, required: true },
+  amountsPaise: {
+    freight: { type: Number, min: 0 },
+    own_vehicle_fuel: { type: Number, min: 0 },
+    loading: { type: Number, min: 0 },
+    unloading: { type: Number, min: 0 },
+    other: { type: Number, min: 0 },
+  },
+  status: { type: String, enum: ['PENDING_REVIEW', 'RECORDED', 'REJECTED'], required: true },
+  reportedBy: { type: String, required: true },
+  reportedAt: { type: Date, required: true },
+  notes: { type: String, trim: true },
+  reviewedBy: { type: String },
+  reviewedAt: { type: Date },
+  reviewReason: { type: String },
+  expenseIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseExpense' }],
+}, { _id: false });
+
 const PurchaseShipmentSchema = new mongoose.Schema(
   {
     tenantId:                { type: String, default: 'shop', index: true },
@@ -44,6 +64,7 @@ const PurchaseShipmentSchema = new mongoose.Schema(
     grnCompletedAt:          { type: Date },
     linkedGrnIds:            [{ type: mongoose.Schema.Types.ObjectId, ref: 'GoodsReceipt' }],
     statusHistory:           [ShipmentStatusEventSchema],
+    staffCostReport:          { type: StaffCostReportSchema },
     notes:                   { type: String, trim: true },
     createdBy:               { type: String, required: true },
     updatedBy:               { type: String },

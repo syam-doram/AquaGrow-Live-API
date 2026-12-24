@@ -1101,3 +1101,58 @@ test('8. Financial PO logistics POST/PUT saves structured vehicleDetails expense
   assert.equal(direct.expense.vehicleDetails?.vehicleNumber, 'AP26TL3183');
   assert.equal(direct.expense.paymentMethod, 'Bank');
 });
+
+test('Staff PO workspace reports actual delivery costs without paying or creating expenses until Admin review', async (t) => {
+  const store = createPhase3bHarness(t);
+  const poId = new mongoose.Types.ObjectId(), closedId = new mongoose.Types.ObjectId();
+  const supplierId = new mongoose.Types.ObjectId();
+  store.purchaseOrders.set(String(poId), { _id: poId, tenantId: 'shop', poNumber: 'PO-STAFF-001', status: 'ORDERED', supplierId, items: [] });
+  store.purchaseOrders.set(String(closedId), { _id: closedId, tenantId: 'shop', poNumber: 'PO-STAFF-002', status: 'RECEIVED', supplierId, items: [] });
+  // Existing harness exposes findById with save/session support.
+  t.mock.method(PurchaseOrder, 'findOne', (filter: any) => {
+    const p = store.purchaseOrders.get(String(filter._id));
+    const result: any = Promise.resolve(p?.tenantId === filter.tenantId ? p : null);
+    result.session = () => result; result.lean = () => result;
+    return result;
+  });
+  const { SupplierPurchaseInvoice } = await import('../models/supplierPurchaseInvoice.js');
+  t.mock.method(SupplierPurchaseInvoice, 'find', () => {
+    const q: any = Promise.resolve([]); q.select = () => q; q.lean = () => q; return q;
+  });
+  const invToken = signAccess({ id: '507f1f77bcf86cd799439012', role: ROLES.INVENTORY_ADMIN, col: 'admin', name: 'InvAdmin' });
+  const ownerToken = signAccess({ id: '507f1f77bcf86cd799439011', role: ROLES.OWNER, col: 'admin', name: 'Owner' });
+  const request = (path: string, token: string, method = 'GET', body?: any) => fetch(baseUrl + '/api' + path, {
+    method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+  const open = await request('/shop/stock-inward/pending-pos', invToken);
+  assert.equal(open.status, 200);
+  assert.deepEqual((await open.json() as any[]).map(p => p.poNumber), ['PO-STAFF-001']);
+  const history = await request('/shop/stock-inward/history-pos', invToken);
+  assert.equal(history.status, 200);
+  assert.deepEqual((await history.json() as any[]).map(p => p.poNumber), ['PO-STAFF-002']);
+  const endpoint = '/shop/stock-inward/pos/' + poId + '/logistics';
+  const input = { logisticsStatus: 'unloaded', vehicleType: 'lorry', vehicleNumber: 'AP26TEST', reportedCostsPaise: { freight: 150000, unloading: 30000 } };
+  assert.equal((await request(endpoint, invToken, 'PUT', { ...input, reportedCostsPaise: { freight: -1 } })).status, 400);
+  assert.equal((await request('/shop/stock-inward/pos/' + closedId + '/logistics', invToken, 'PUT', input)).status, 409);
+  const saved = await request(endpoint, invToken, 'PUT', input);
+  assert.equal(saved.status, 200);
+  const { shipment } = await saved.json() as any;
+  assert.equal(shipment.staffCostReport.status, 'PENDING_REVIEW');
+  assert.equal(shipment.staffCostReport.amountsPaise.freight, 150000);
+  assert.equal(store.purchaseExpenses.length, 0);
+  const read = await request(endpoint, invToken);
+  assert.equal(read.status, 200);
+  assert.equal((await read.json() as any).shipments[0].vehicleNumber, 'AP26TEST');
+  assert.equal((await request(endpoint, invToken, 'PUT', { ...input, shipmentId: shipment._id, expectedCostRevision: 'stale' })).status, 409);
+  const review = '/purchase-orders/' + poId + '/logistics/' + shipment._id + '/staff-cost-review';
+  const approve = { action: 'record', revision: shipment.staffCostReport.revision };
+  assert.equal((await request(review, invToken, 'POST', approve)).status, 403);
+  const approved = await request(review, ownerToken, 'POST', approve);
+  assert.equal(approved.status, 200, await approved.clone().text());
+  assert.equal((await approved.json() as any).shipment.staffCostReport.status, 'RECORDED');
+  assert.equal(store.purchaseExpenses.length, 2);
+  assert.ok(store.purchaseExpenses.every(e => e.paymentStatus === 'unpaid' && e.paidAmountPaise === 0));
+  assert.equal((await request(review, ownerToken, 'POST', approve)).status, 200);
+  assert.equal(store.purchaseExpenses.length, 2);
+  assert.equal((await request(endpoint, invToken, 'PUT', { ...input, shipmentId: shipment._id, expectedCostRevision: shipment.staffCostReport.revision })).status, 409);
+});

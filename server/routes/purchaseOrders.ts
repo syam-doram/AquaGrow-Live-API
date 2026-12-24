@@ -60,6 +60,7 @@ import {
   reversePurchaseExpense,
 } from '../services/supplierPayableService.js';
 import { sendErpError } from '../services/erpErrors.js';
+import { reviewStaffPoCostReport } from '../services/staffPoCostReport.js';
 
 function expandPoStatusFilter(rawStatus: string): string[] {
   const s = String(rawStatus || '').trim();
@@ -1570,6 +1571,21 @@ router.put(
   requireAnyAdmin,
   requirePermission('purchases:logistics:manage'),
   handleUpsertLogistics
+);
+
+// Financial Admin converts a reported cost to unpaid logistics expenses atomically.
+router.post('/:id/logistics/:shipmentId/staff-cost-review',
+  requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:expenses'),
+  async (req: any, res) => {
+    try {
+      const shipment = await reviewStaffPoCostReport({
+        tenantId: req.user?.tenantId || 'shop', purchaseOrderId: req.params.id, shipmentId: req.params.shipmentId,
+        revision: String(req.body?.revision || ''), action: req.body?.action,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined, reviewedBy: req.user.id,
+      });
+      res.json({ shipment: serializePurchaseShipment(shipment) });
+    } catch (err) { sendErpError(res, err, '[purchaseOrders staff-cost-review POST]'); }
+  }
 );
 
 export default router;
