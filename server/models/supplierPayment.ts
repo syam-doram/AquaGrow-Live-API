@@ -1,5 +1,6 @@
 // supplierPayment.ts — ERP wholesale supplier payment ledger records (paise-canonical)
 import mongoose from 'mongoose';
+import { SUPPLIER_PAYMENT_PROOF_TYPES } from '../utils/supplierPaymentProof.js';
 
 const PoPaymentAllocationSchema = new mongoose.Schema(
   {
@@ -67,7 +68,7 @@ const SupplierPaymentSchema = new mongoose.Schema(
     },
     chequeClearedAt:       { type: Date },
     chequeBounceReason:    { type: String, trim: true },
-    proofType:             { type: String, enum: ['BANK_STATEMENT', 'UPI_RECEIPT', 'CASH_RECEIPT', 'CLEARED_CHEQUE', 'SCREENSHOT', 'OTHER'] },
+    proofType:             { type: String, enum: [...SUPPLIER_PAYMENT_PROOF_TYPES] },
     proofUrl:              { type: String, trim: true },
     proofName:             { type: String, trim: true },
     verificationStatus: {

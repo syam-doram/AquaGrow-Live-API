@@ -34,6 +34,7 @@ import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import { computeBaseUnitsPerPackage } from '../utils/packageConversion.js';
 import { withTransaction } from '../utils/transaction.js';
+import { normalizeSupplierPaymentProofType, type SupplierPaymentProofInput } from '../utils/supplierPaymentProof.js';
 import { ErpError } from './erpErrors.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { recomputeProductProcurementSync } from './procurementSyncService.js';
@@ -1245,7 +1246,7 @@ export interface RecordSupplierPaymentInput {
   chequeDate?: string | Date;
   chequeBankName?: string;
   chequeClearedImmediate?: boolean;
-  proofType?: 'BANK_STATEMENT' | 'UPI_RECEIPT' | 'CASH_RECEIPT' | 'CLEARED_CHEQUE' | 'SCREENSHOT' | 'OTHER';
+  proofType?: SupplierPaymentProofInput;
   proofUrl?: string;
   proofName?: string;
   paidAt?: string | Date;
@@ -1268,6 +1269,9 @@ export async function recordSupplierPaymentCanonical(params: RecordSupplierPayme
       const existing: any = await SupplierPayment.findOne({ idempotencyKey: cleanKey }).session(session);
       if (existing) return { supplierPayment: existing, _idempotent: true };
     }
+
+    // Validate and normalize before allocating amounts, sequence numbers or postings.
+    const proofType = normalizeSupplierPaymentProofType(params.proofType);
 
     // Resolve supplier from PO if supplierId omitted (PO-level entry convenience)
     let resolvedSupplierId = params.supplierId;
@@ -1524,7 +1528,7 @@ export async function recordSupplierPaymentCanonical(params: RecordSupplierPayme
           chequeBankName: params.chequeBankName,
           chequeClearanceStatus,
           ...(chequeClearanceStatus === 'CLEARED' ? { chequeClearedAt: now } : {}),
-          proofType: params.proofType,
+          proofType,
           proofUrl: params.proofUrl,
           proofName: params.proofName,
           verificationStatus: initialStatus,

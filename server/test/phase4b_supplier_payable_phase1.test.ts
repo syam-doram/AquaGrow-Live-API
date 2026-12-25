@@ -28,6 +28,7 @@ import {
   inspectGrnReversalEligibility,
 } from '../services/supplierPayableService.js';
 import { AuditLog } from '../utils/auditLog.js';
+import { normalizeSupplierPaymentProofType, SUPPLIER_PAYMENT_PROOF_TYPES } from '../utils/supplierPaymentProof.js';
 import { signAccess } from '../utils/auth.js';
 
 let server: Server;
@@ -1152,4 +1153,145 @@ test('Phase 1.6: Non-mutating Dry-Run Staging Reconciliation reproduces exact Sr
   assert.equal(sriSummary.before.orphanGrnLiabilityPaise, 5755080);
   assert.equal(sriSummary.afterOptionA_VoidOrphansAndSplitSpay.outstandingPayablePaise, 0);
   assert.equal(sriSummary.afterOptionB_RetainOrphansAndSplitSpay.outstandingPayablePaise, 5755080);
+});
+
+
+test('Supplier payment proof types normalize legacy values and validate against the real Mongoose model', async () => {
+  const cases = [
+    ...SUPPLIER_PAYMENT_PROOF_TYPES.map((type) => [type, type] as const),
+    ['UPI_SCREENSHOT', 'SCREENSHOT'],
+    ['RECEIPT', 'CASH_RECEIPT'],
+    ['NONE', undefined],
+    ['', undefined],
+    [undefined, undefined],
+    [null, undefined],
+  ] as const;
+  for (const [input, expected] of cases) {
+    const proofType = normalizeSupplierPaymentProofType(input);
+    assert.equal(proofType, expected);
+    const document = new SupplierPayment({
+      supplierId: new mongoose.Types.ObjectId(),
+      amountPaise: 10000,
+      amount: 100,
+      method: 'UPI',
+      createdBy: 'proof-test',
+      proofType,
+    });
+    await document.validate();
+    assert.equal(document.proofType, expected);
+  }
+  for (const invalid of ['UNKNOWN', 'toString', { value: 'SCREENSHOT' }, true, 42]) {
+    assert.throws(() => normalizeSupplierPaymentProofType(invalid), {
+      code: 'INVALID_SUPPLIER_PAYMENT_PROOF_TYPE',
+      statusCode: 400,
+    });
+  }
+});
+
+test('Both supplier payment endpoints accept old and new proof options without bypassing verification or cheque clearance', async (t) => {
+  const { store } = createPhase1Harness(t);
+  const tokens = makeTokens();
+  invalidateRolePermissionCache();
+  t.after(() => invalidateRolePermissionCache());
+  const supId = new mongoose.Types.ObjectId();
+  const poId = new mongoose.Types.ObjectId();
+  const grId = new mongoose.Types.ObjectId();
+  store.suppliers.set(String(supId), {
+    _id: supId, name: 'Proof regression supplier', code: 'SUP-PROOF',
+    outstandingPayablePaise: 1000000, unallocatedAdvancePaise: 0, status: 'active',
+  });
+  store.purchaseOrders.set(String(poId), {
+    _id: poId, poNumber: 'PO-PROOF-01', supplierId: supId,
+    purchaseType: 'owned', status: 'RECEIVED', orderDate: new Date('2026-12-01T10:00:00Z'),
+    confirmedPayablePaise: 1000000, paidAmountPaise: 0, balancePaise: 1000000,
+    paymentStatus: 'unpaid', items: [],
+  });
+  store.goodsReceipts.set(String(grId), {
+    _id: grId, receiptNumber: 'GR-PROOF-01', purchaseOrderId: poId, supplierId: supId,
+    ownershipType: 'owned', status: 'POSTED', receiptDate: new Date('2026-12-02T10:00:00Z'),
+    totalExpectedCostPaise: 1000000, items: [],
+  });
+  store.roles.set(ROLES.STOCK_STAFF, {
+    roleKey: ROLES.STOCK_STAFF, isSystem: true, isActive: true,
+    permissions: [...(DEFAULT_ROLE_PERMISSIONS[ROLES.STOCK_STAFF] || []), 'purchases:payments:submit'],
+  });
+  invalidateRolePermissionCache();
+
+  async function submit(path: string, body: Record<string, unknown>, token = tokens.owner) {
+    return fetch(baseUrl + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify(body),
+    });
+  }
+  const poPath = '/api/purchase-orders/' + poId + '/payments';
+  const supplierPath = '/api/suppliers/' + supId + '/payments';
+  // The reported error was an immediately verified UPI payment from the old UI.
+  const posted = await submit(poPath, {
+    amount: 100, method: 'UPI', proofType: 'UPI_SCREENSHOT', referenceNumber: 'PROOF-UTR-001',
+    proofName: 'UPI receipt', proofUrl: 'https://example.com/receipt.png', idempotencyKey: 'proof-regression-001',
+  });
+  const postedBody = await posted.json();
+  assert.equal(posted.status, 201, JSON.stringify(postedBody));
+  assert.equal(postedBody.supplierPayment.proofType, 'SCREENSHOT');
+  assert.equal(postedBody.supplierPayment.verificationStatus, 'VERIFIED');
+  assert.equal(postedBody.supplierPayment.referenceNumber, 'PROOF-UTR-001');
+  assert.equal(postedBody.supplierPayment.proofName, 'UPI receipt');
+  assert.equal(postedBody.supplierPayment.proofUrl, 'https://example.com/receipt.png');
+  assert.equal(store.purchaseOrders.get(String(poId)).paidAmountPaise, 10000);
+  const retry = await submit(poPath, {
+    amount: 100, method: 'UPI', proofType: 'SCREENSHOT', idempotencyKey: 'proof-regression-001',
+  });
+  assert.equal(retry.status, 200);
+  assert.equal(store.supplierPayments.size, 1, 'An idempotent retry must not create a second payment');
+
+  const cases = [
+    ['NONE', undefined, 'Cash'],
+    [undefined, undefined, 'Cash'],
+    ['RECEIPT', 'CASH_RECEIPT', 'Cash'],
+    ['CASH_RECEIPT', 'CASH_RECEIPT', 'Cash'],
+    ['UTR', 'UTR', 'Bank'],
+    ['BANK_STATEMENT', 'BANK_STATEMENT', 'Bank'],
+    ['UPI_RECEIPT', 'UPI_RECEIPT', 'UPI'],
+    ['SCREENSHOT', 'SCREENSHOT', 'UPI'],
+    ['CHEQUE_COPY', 'CHEQUE_COPY', 'Cheque'],
+    ['CLEARED_CHEQUE', 'CLEARED_CHEQUE', 'Cheque'],
+    ['OTHER', 'OTHER', 'UPI'],
+  ] as const;
+
+  for (const [i, [input, expected, method]] of cases.entries()) {
+    const path = i % 2 === 0 ? poPath : supplierPath;
+    const res = await submit(path, {
+      amount: 10, method, proofType: input, purchaseOrderId: String(poId),
+      allocationMode: 'single_po', submitForVerification: true,
+      ...(method === 'Cheque' ? { chequeNumber: 'COPY-' + i } : {}),
+    });
+    const data = await res.json();
+    assert.equal(res.status, 201, String(input) + ': ' + JSON.stringify(data));
+    assert.equal(data.supplierPayment.proofType, expected);
+    assert.equal(data.supplierPayment.verificationStatus, 'PENDING_VERIFICATION');
+    if (method === 'Cheque') assert.equal(data.supplierPayment.chequeClearanceStatus, 'PENDING_CLEARANCE');
+  }
+
+  const staff = await submit(supplierPath, {
+    amount: 10, method: 'UPI', proofType: 'UPI_SCREENSHOT', purchaseOrderId: String(poId),
+    allocationMode: 'single_po', submitForVerification: false,
+  }, tokens.staff);
+  const staffBody = await staff.json();
+  assert.equal(staff.status, 201, JSON.stringify(staffBody));
+  assert.equal(staffBody.supplierPayment.proofType, 'SCREENSHOT');
+  assert.equal(staffBody.supplierPayment.verificationStatus, 'PENDING_VERIFICATION');
+  assert.equal(store.purchaseOrders.get(String(poId)).paidAmountPaise, 10000);
+
+  const before = store.supplierPayments.size;
+  for (const path of [poPath, supplierPath]) {
+    const res = await submit(path, {
+      amount: 100, method: 'UPI', proofType: 'NOT_A_PROOF', purchaseOrderId: String(poId),
+    });
+    assert.equal(res.status, 400);
+    const data = await res.json();
+    assert.equal(data.code, 'INVALID_SUPPLIER_PAYMENT_PROOF_TYPE');
+  }
+  assert.equal(store.supplierPayments.size, before, 'Invalid proof must not create a payment');
+  assert.equal(store.purchaseOrders.get(String(poId)).paidAmountPaise, 10000);
 });
