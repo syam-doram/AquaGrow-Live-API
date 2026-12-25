@@ -21,6 +21,7 @@ import {
 import { computeBaseUnitsPerPackage, normalizePackageType } from '../utils/packageConversion.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
 import { computeNormalizedProductPricing } from '../utils/productReadiness.js';
+import { assertPoPurchaseRatesReady, resolvePoPurchaseRate } from '../utils/poPurchaseRate.js';
 import { validateSafeAttachmentInput } from '../utils/attachmentValidation.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
@@ -201,16 +202,17 @@ async function normalizePoLinesAndTotals(params: {
     }
 
     const product: any = await Product.findById(item.productId)
-      .select('name code category company companyId brand brandId packageType packSize unit baseStockUnit unitConversions gstRate gstInclusive rateTaxBasis mrp mrpPaise')
+      .select('name code category company companyId brand brandId packageType packSize unit baseStockUnit unitConversions gstRate gstInclusive rateTaxBasis mrp mrpPaise pricingBasis purchaseRate purchaseRatePaise')
       .session(session);
     if (!product) {
       throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found: ${item.productId}`);
     }
 
-    const prevLine =
+    const matchedLine =
       (item._id && existingByItemId.get(String(item._id))) ||
       (item.purchaseItemId && existingByItemId.get(String(item.purchaseItemId))) ||
       existingByProductId.get(String(product._id));
+    const prevLine = matchedLine && String(matchedLine.productId) === String(product._id) ? matchedLine : undefined;
 
     const resolvedPackageType = normalizePackageType(
       item.packageType || product.packageType,
@@ -226,24 +228,9 @@ async function normalizePoLinesAndTotals(params: {
       unitConversions: product.unitConversions,
     });
 
-    const explicitRateProvided =
-      item.ratePerPackagePaise != null ||
-      item.ratePerPackage != null ||
-      item.ratePaise != null ||
-      item.rate != null;
-
-    let ratePaise =
-      item.ratePerPackagePaise != null
-        ? Math.round(Number(item.ratePerPackagePaise))
-        : item.ratePerPackage != null
-          ? toPaiseOptional(item.ratePerPackage) ?? 0
-          : item.ratePaise != null
-            ? Math.round(Number(item.ratePaise))
-            : toPaiseOptional(item.rate) ?? 0;
-
-    if (preserveExistingFinancials && !explicitRateProvided && prevLine) {
-      ratePaise = Number(prevLine.ratePerPackagePaise ?? prevLine.ratePaise ?? toPaiseOptional(prevLine.ratePerPackage ?? prevLine.rate) ?? 0);
-    }
+    const { ratePaise, taxBasis, gstPercent } = resolvePoPurchaseRate(
+      item, product, prevLine, preserveExistingFinancials
+    );
 
     const discountPercent =
       preserveExistingFinancials && item.discountPercent == null && prevLine
@@ -255,18 +242,8 @@ async function normalizePoLinesAndTotals(params: {
         ? Math.round(Number(item.discountAmountPaise))
         : toPaiseOptional(item.discountAmount) ?? 0;
 
-    const taxBasis =
-      preserveExistingFinancials && !item.taxBasis && prevLine
-        ? (prevLine.taxBasis || product.rateTaxBasis || 'exclusive')
-        : (item.taxBasis || product.rateTaxBasis || 'exclusive');
-
-    const gstPercent =
-      preserveExistingFinancials && item.gstPercent == null && prevLine
-        ? Number(prevLine.gstPercent ?? product.gstRate ?? 0)
-        : Number(item.gstPercent ?? product.gstRate ?? 0);
-
-    if (!Number.isFinite(ratePaise) || ratePaise < 0) {
-      throw new ErpError(400, 'INVALID_RATE', `Purchase rate cannot be negative for ${product.name}`);
+    if (taxBasis !== 'inclusive' && taxBasis !== 'exclusive') {
+      throw new ErpError(400, 'INVALID_TAX_BASIS', `Invalid purchase tax basis for ${product.name}`);
     }
     if (!Number.isFinite(gstPercent) || gstPercent < 0 || gstPercent > 100) {
       throw new ErpError(400, 'INVALID_GST_RATE', `GST percentage must be between 0 and 100 for ${product.name}`);
@@ -787,7 +764,9 @@ export async function updateDraftPurchaseOrder(params: {
               it.ratePerPackagePaise != null ||
               it.discountPercent != null ||
               it.discountAmount != null ||
-              it.discountAmountPaise != null
+              it.discountAmountPaise != null ||
+              it.gstPercent != null ||
+              it.taxBasis != null
           ));
       if (hasRateMutation) {
         throw new ErpError(
@@ -960,6 +939,8 @@ export async function transitionPurchaseOrderStatus(params: {
         `Cannot transition PO ${po.poNumber} from ${current} to ${target}`
       );
     }
+
+    if (target === 'APPROVED') assertPoPurchaseRatesReady(po.items || []);
 
     if (target === 'CANCELLED') {
       const reasonVal = String(params.cancellationReason ?? params.reason ?? '').trim();

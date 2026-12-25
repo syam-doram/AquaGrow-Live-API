@@ -1010,3 +1010,61 @@ test('Phase 4B UAT: PO Print payload exposes Order/Received Dates, Vehicle Detai
   assert.equal(invPrint.expenses, undefined);
   assert.equal(invPrint.purchaseOrder.totalExpectedAmountPaise, undefined);
 });
+
+test('PO auto pricing through create/edit/approve preserves snapshots and blocks missing rates', async (t) => {
+  const { store, compId, supId, p1Id, p2Id } = createLifecycleHarness(t);
+  const ownerToken = signAccess({ id: '507f1f77bcf86cd799439011', role: ROLES.OWNER, col: 'admin' });
+  const invToken = signAccess({ id: '507f1f77bcf86cd799439012', role: ROLES.INVENTORY_ADMIN, col: 'admin' });
+  const request = (path: string, method: string, body?: any, token = ownerToken) => fetch(`${baseUrl}/api/purchase-orders${path}`, {
+    method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const p2 = store.products.get(String(p2Id));
+  p2.purchaseRate = 0;
+  p2.purchaseRatePaise = 0;
+  const create = await request('', 'POST', { companyId: String(compId), supplierId: String(supId),
+    items: [{ productId: String(p1Id), orderedPackages: 2 }, { productId: String(p2Id), orderedPackages: 3, rate: 0 }] });
+  assert.equal(create.status, 201);
+  const draft: any = await create.json();
+  assert.equal(draft.items[0].ratePerPackagePaise, 98000);
+  assert.equal(draft.items[1].ratePerPackagePaise, 0);
+  assert.equal(draft.totalExpectedAmountPaise, 196000);
+  const missing = await request(`/${draft._id}/approve`, 'POST');
+  assert.equal(missing.status, 400);
+  assert.equal((await missing.json()).code, 'PO_PURCHASE_RATE_REQUIRED');
+  assert.equal(store.purchaseOrders.get(draft._id).status, 'DRAFT');
+
+  p2.purchaseRatePaise = 62000;
+  p2.purchaseRate = 620;
+  const p1 = store.products.get(String(p1Id));
+  p1.purchaseRatePaise = 110000;
+  p1.purchaseRate = 1100;
+  const edit = await request(`/${draft._id}`, 'PUT', { items: [
+    { productId: String(p1Id), orderedPackages: 2, ratePerPackage: 980, taxBasis: 'inclusive', gstPercent: 0 },
+    { productId: String(p2Id), orderedPackages: 3, freeQty: 1, discountPercent: 10 },
+  ] });
+  assert.equal(edit.status, 200);
+  const edited: any = await edit.json();
+  assert.equal(edited.items[0].ratePerPackagePaise, 98000);
+  assert.equal(edited.items[1].ratePerPackagePaise, 62000);
+  assert.equal(edited.items[1].taxBasis, 'exclusive');
+  assert.equal(edited.items[1].gstPercent, 5);
+  assert.equal(edited.totalExpectedAmountPaise, 371770);
+
+  const forbidden = await request(`/${draft._id}`, 'PUT', { status: 'APPROVED' }, invToken);
+  assert.equal(forbidden.status, 403);
+  p2.purchaseRatePaise = 70000;
+  const approved = await request(`/${draft._id}/approve`, 'POST');
+  assert.equal(approved.status, 200);
+  const snapshot: any = await approved.json();
+  assert.equal(snapshot.items[1].ratePerPackagePaise, 62000);
+  assert.equal(snapshot.totalExpectedAmountPaise, 371770);
+  const forbiddenEdit = await request(`/${draft._id}`, 'PUT', { items: [{ productId: String(p2Id), orderedPackages: 3 }] });
+  assert.equal(forbiddenEdit.status, 409);
+  const redacted = await request('', 'POST', { companyId: String(compId), supplierId: String(supId),
+    items: [{ productId: String(p1Id), orderedPackages: 1 }] }, invToken);
+  assert.equal(redacted.status, 201);
+  const hidden: any = await redacted.json();
+  assert.equal(hidden.items[0].ratePerPackagePaise, undefined);
+  assert.equal(store.purchaseOrders.get(hidden._id).items[0].ratePerPackagePaise, 110000);
+});

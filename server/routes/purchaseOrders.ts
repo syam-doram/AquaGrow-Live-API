@@ -791,6 +791,7 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
       const bodyHasRates =
         Number(req.body?.orderDiscountPercent || 0) > 0 ||
         Number(req.body?.orderDiscountAmount || 0) > 0 ||
+        Number(req.body?.orderDiscountPaise || 0) !== 0 ||
         (Array.isArray(req.body?.items) &&
           req.body.items.some(
             (it: any) =>
@@ -798,7 +799,9 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
               it.ratePaise != null ||
               it.ratePerPackage != null ||
               it.ratePerPackagePaise != null ||
-              Number(it.discountPercent || 0) > 0
+              Number(it.discountPercent || 0) !== 0 ||
+              it.discountAmount != null || it.discountAmountPaise != null ||
+              it.gstPercent != null || it.taxBasis != null
           ));
       if (bodyHasRates) {
         return res.status(403).json({
@@ -951,6 +954,18 @@ router.put('/:id', requireAnyAdmin, requirePermission('purchases:create'), async
     const financialOk = isFinancialAuthorized(req.user?.role);
 
     if (req.body.status !== undefined) {
+      if (normalizePoStatus(req.body.status) === 'APPROVED') {
+        if (!financialOk) return res.status(403).json({
+          error: 'Financial authorization is required to approve purchase orders.',
+          code: 'FINANCIAL_ACCESS_REQUIRED',
+        });
+        if (Object.keys(req.body).some((key) => !['status', 'reason'].includes(key))) {
+          return res.status(400).json({
+            error: 'Save draft changes before approving the purchase order.',
+            code: 'SAVE_DRAFT_BEFORE_APPROVAL',
+          });
+        }
+      }
       const transitioned = await transitionPurchaseOrderStatus({
         tenantId: req.user.tenantId || 'shop',
         purchaseOrderId: req.params.id,
@@ -964,7 +979,7 @@ router.put('/:id', requireAnyAdmin, requirePermission('purchases:create'), async
         updatedByName: req.user.name || req.user.email,
       });
       const normAfter = normalizePoStatus(transitioned.status);
-      if (normAfter === 'CANCELLED' || normAfter === 'CLOSED') {
+      if (normAfter === 'APPROVED' || normAfter === 'CANCELLED' || normAfter === 'CLOSED') {
         return res.json(serializePurchaseOrder(transitioned, req.user?.role));
       }
     }
