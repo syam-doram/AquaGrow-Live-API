@@ -150,6 +150,7 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
     } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
+      payLater: req.body.payLater === true,
       customerType,
       billingMode,
       whatsappOptIn: whatsappOptIn !== undefined ? Boolean(whatsappOptIn) : undefined,
@@ -220,6 +221,7 @@ router.post('/:id/payment', requirePermission('sales:create'), async (req: any, 
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
     });
+    const paymentConfirmation = await WhatsAppService.notifyFullyPaidInvoices(result);
     const allPayments = await Payment.find({ invoiceId: req.params.id }).sort({ createdAt: 1 });
     const totalPaidPaise = allPayments.reduce(
       (s, p) => s + ((p as any).amountPaise ?? toPaise(p.amount || 0)),
@@ -228,6 +230,7 @@ router.post('/:id/payment', requirePermission('sales:create'), async (req: any, 
     const { invoice: _rawInvoice, ...restResult } = result;
     res.status(result._idempotent ? 200 : 201).json({
       ...restResult,
+      paymentConfirmation,
       invoice: serializeInvoice(result.invoice, req.user?.role),
       payments: allPayments,
       totalPaid: fromPaise(totalPaidPaise),

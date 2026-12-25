@@ -276,6 +276,9 @@ router.post('/retry/:id', requireAnyAdmin, requirePermission('whatsapp:manage'),
     if (['sent', 'delivered', 'read'].includes(msg.status)) {
       return res.status(409).json({ error: `Message already ${msg.status}; duplicate retry prevented.`, code: 'ALREADY_SENT' });
     }
+    if (msg.messageType === 'payment_confirmation') {
+      return res.status(409).json({ error: 'Payment confirmation cannot be automatically retried. Verify recipient delivery, then share the paid invoice manually if required. Do not post the payment again.' });
+    }
     const allowOverride = Boolean(req.body?.confirmAmbiguousOverride);
     if ((msg.ambiguousFailure || msg.status === 'ambiguous_review_required') && !allowOverride) {
       return res.status(409).json({

@@ -37,6 +37,7 @@ import {
   getFarmerOutstandingPaise,
   requireShopFarmer,
   validateFarmerCreditEligibility,
+  evaluateFarmerCreditPolicy,
 } from './farmerCreditService.js';
 import { nextSequenceNumber, getIstDateKey } from './sequenceService.js';
 import { resolveReturnInvoiceLine, returnLineKey } from './invoiceReturnLine.js';
@@ -170,6 +171,7 @@ function hashSalePayload(input: {
   farmerId?: string;
   customerType?: string;
   billingMode?: string;
+  payLater?: boolean;
   cultureId?: string;
   items: any[];
   overallDiscount?: OverallBillDiscountInput;
@@ -181,6 +183,7 @@ function hashSalePayload(input: {
     farmerId: input.farmerId ? String(input.farmerId) : 'WALK_IN',
     customerType: input.customerType || 'shop_farmer',
     billingMode: input.billingMode || null,
+    ...(input.payLater ? { payLater: true } : {}),
     cultureId: input.cultureId ? String(input.cultureId) : null,
     items: (input.items || []).map((it) => ({
       productId: String(it.productId),
@@ -205,6 +208,7 @@ export interface CreateSaleInvoiceParams {
   customerType?: 'shop_farmer' | 'walk_in';
   customerCategory?: 'walk_in' | 'cash_customer' | 'shop_farmer';
   billingMode?: 'cash' | 'credit';
+  payLater?: boolean;
   strictCreditValidation?: boolean;
   whatsappOptIn?: boolean;
   farmerId?: string;
@@ -231,6 +235,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     customerCategory,
     billingMode,
     strictCreditValidation = false,
+    payLater = false,
     whatsappOptIn,
     farmerId,
     walkInCustomer,
@@ -252,6 +257,9 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
   const isFinancialAdmin = isFinancialAuthorized(userRole);
   const isWalkIn = customerType === 'walk_in' || (!farmerId && Boolean(walkInCustomer));
   const enforceStrictCredit = Boolean(strictCreditValidation || billingMode === 'credit');
+  if (payLater && (isWalkIn || !farmerId || billingMode !== 'cash' || enforceStrictCredit)) {
+    throw new ErpError(422, 'PAY_LATER_REGISTERED_CASH_ONLY', 'Pay Later is available only for registered customers on cash billing.');
+  }
   if ((!farmerId && !isWalkIn) || !Array.isArray(items) || items.length === 0) {
     throw new ErpError(400, 'INVALID_INVOICE_PAYLOAD', 'farmerId (or walk_in customerType) and non-empty items array are required.');
   }
@@ -273,6 +281,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     farmerId: isWalkIn ? 'WALK_IN' : farmerId,
     customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
     billingMode: resolvedBillingMode,
+    payLater,
     cultureId,
     items,
     overallDiscount,
@@ -621,7 +630,11 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       );
     }
 
-    if (billingMode === 'cash' && creditAmountPaise > 0) {
+    if (payLater && (paidAmountPaise !== 0 || creditAmountPaise <= 0 || paymentMode !== 'Credit')) {
+      throw new ErpError(422, 'INVALID_PAY_LATER_PAYMENT', 'Pay Later requires a fully unpaid bill. Collect later from Payments.');
+    }
+
+    if (billingMode === 'cash' && creditAmountPaise > 0 && !payLater) {
       throw new ErpError(
         422,
         'CASH_BILLING_REQUIRES_FULL_PAYMENT',
@@ -639,7 +652,9 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         session,
       });
       registeredFarmer = resEval.farmer;
-      creditEval = resEval.evaluation;
+      creditEval = payLater
+        ? evaluateFarmerCreditPolicy(registeredFarmer, creditAmountPaise, { enforceCreditApproval: true })
+        : resEval.evaluation;
     }
 
     const effectiveFarmerKey = isWalkIn ? 'WALK_IN' : String(registeredFarmer._id);
@@ -647,7 +662,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     const invoiceStatus =
       creditAmountPaise === 0
         ? 'paid'
-        : paidAmountPaise > 0
+        : paidAmountPaise > 0 || payLater
           ? 'finalized'
           : 'draft';
 
@@ -734,6 +749,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           costOfGoodsPaise,
           grossProfitPaise,
           paymentMode,
+          paymentDeferred: payLater,
           paymentStatus,
           status: invoiceStatus,
           ...(customerAcknowledgement
@@ -989,6 +1005,7 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
           invoice: existingInvoice,
           updatedFarmerCredit: existingFarmer?.totalCredit,
           updatedFarmerCreditPaise: existingFarmer ? getFarmerOutstandingPaise(existingFarmer) : undefined,
+          fullyPaidInvoiceIds: [] as string[],
           _idempotent: true,
         };
       }
@@ -1013,6 +1030,9 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
       throw new ErpError(400, 'FARMER_ID_REQUIRED', 'farmerId or valid invoiceId is required.');
     }
 
+    if (targetInvoice && (String(targetInvoice.farmerId) !== String(effectiveFarmerId) || (targetInvoice.tenantId || 'shop') !== tenantId)) {
+      throw new ErpError(403, 'PAYMENT_INVOICE_MISMATCH', 'Invoice does not belong to this customer or shop.');
+    }
     const farmer = await requireShopFarmer(String(effectiveFarmerId), session);
 
       const paymentNormalized = normalizeSalePaymentInput(
@@ -1032,6 +1052,13 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
       throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Positive payment amount is required.');
     }
 
+    const fullyPaidInvoiceIds: string[] = [];
+    const receiptMode = paymentNormalized.allocations.length > 1 ? 'Mixed' : paymentNormalized.allocations[0]?.method;
+    const updateDeferredMode = (inv: any, previouslyPaid: number) => {
+      if (inv.paymentDeferred && receiptMode) {
+        inv.paymentMode = previouslyPaid > 0 && inv.paymentMode !== receiptMode ? 'Mixed' : receiptMode;
+      }
+    };
     const invoiceAllocations: Array<{ invoiceId: mongoose.Types.ObjectId; allocatedAmountPaise: number; allocatedAmount: number }> = [];
 
     if (targetInvoice) {
@@ -1054,6 +1081,8 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
       targetInvoice.creditAmount = fromPaise(nextCreditPaise);
       targetInvoice.paymentStatus = nextCreditPaise === 0 ? 'paid' : 'partial';
       targetInvoice.status = nextCreditPaise === 0 ? 'paid' : 'finalized';
+      updateDeferredMode(targetInvoice, invPaidPaise);
+      if (nextCreditPaise === 0 && invRemainingPaise > 0) fullyPaidInvoiceIds.push(String(targetInvoice._id));
       await targetInvoice.save({ session });
 
       invoiceAllocations.push({
@@ -1087,6 +1116,8 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
         inv.creditAmount = fromPaise(nextCreditPaise);
         inv.paymentStatus = nextCreditPaise === 0 ? 'paid' : 'partial';
         inv.status = nextCreditPaise === 0 ? 'paid' : 'finalized';
+        updateDeferredMode(inv, invPaidPaise);
+        if (nextCreditPaise === 0) fullyPaidInvoiceIds.push(String(inv._id));
         await inv.save({ session });
 
         invoiceAllocations.push({
@@ -1211,6 +1242,7 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
       invoice: targetInvoice,
       updatedFarmerCredit: farmer.totalCredit,
       updatedFarmerCreditPaise: farmer.totalCreditPaise,
+      fullyPaidInvoiceIds,
       _idempotent: false,
     };
   });

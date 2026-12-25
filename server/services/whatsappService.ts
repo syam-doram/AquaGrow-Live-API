@@ -28,6 +28,65 @@ export const SANDBOX_TEST_PHONE_NUMBER_ID = '1492104770655248';
 export const SANDBOX_TEST_WABA_ID = '4793462374314104';
 export const SANDBOX_ALLOWED_RECIPIENT = '917382279533';
 export const INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS = 7;
+const KAKATIYA_INVOICE_TEMPLATE = 'kakatiya_invoice_pdf_utility';
+const isKakatiyaInvoiceTemplate = (name: string) => [KAKATIYA_INVOICE_TEMPLATE, 'kakatiya_invoice_utility'].includes(name);
+const KAKATIYA_INVOICE_LAYOUT = 'kakatiya_receipt_v1';
+const KAKATIYA_INVOICE_BODY = `Dear {{1}},
+
+Thank you for your purchase from KAKATIYA AQUA NEEDS.
+
+Invoice Number: {{2}}
+Invoice Date: {{3}}
+Total Amount: Rs. {{4}}
+Paid Amount: Rs. {{5}}
+Balance Due: Rs. {{6}}
+Payment Mode: {{7}}
+
+Please find your invoice attached as a PDF.
+
+For any invoice-related queries, please contact us.`;
+
+function matchesKakatiyaInvoiceBody(body: string): boolean {
+  // Match the actual approved template contract, not merely the maximum variable index.
+  const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
+  return normalize(body) === normalize(KAKATIYA_INVOICE_BODY);
+}
+
+function isVerifiedInvoiceTemplate(doc: any, name: string, language: string): boolean {
+  return Boolean(
+    doc?.metaTemplateVerifiedApproved &&
+    doc.metaTemplateVerifiedName === name &&
+    doc.metaTemplateVerifiedLanguage === language &&
+    (!isKakatiyaInvoiceTemplate(name) || doc.metaTemplateVerifiedInvoiceLayout === KAKATIYA_INVOICE_LAYOUT)
+  );
+}
+export const PAYMENT_CONFIRMATION_TEMPLATE = 'kakatiya_invoice_payment_received';
+export const PAYMENT_CONFIRMATION_BODY = `Dear {{1}},
+
+We have received your payment for invoice {{2}}.
+
+Payment Received: Rs. {{3}}
+Payment Date: {{4}}
+Payment Mode: {{5}}
+Total Invoice Amount: Rs. {{6}}
+
+Your invoice is now fully paid.
+Balance Due: Rs. 0.00
+
+Thank you.
+KAKATIYA AQUA NEEDS`;
+export function matchesPaymentConfirmationTemplate(tpl: any): boolean {
+  const normalize = (v: unknown) => String(v || '').replace(/\s+/g, ' ').trim();
+  const components = Array.isArray(tpl?.components) ? tpl.components : [];
+  const body = components.filter((c: any) => c.type === 'BODY');
+  const headers = components.filter((c: any) => c.type === 'HEADER');
+  return tpl?.name === PAYMENT_CONFIRMATION_TEMPLATE && tpl.language === 'en' &&
+    tpl.category === 'UTILITY' && tpl.status === 'APPROVED' &&
+    body.length === 1 && normalize(body[0].text) === normalize(PAYMENT_CONFIRMATION_BODY) &&
+    headers.length <= 1 && headers.every((h: any) => h.format === 'TEXT' && !String(h.text || '').includes('{{')) &&
+    components.every((c: any) => ['HEADER', 'BODY', 'FOOTER'].includes(c.type));
+}
+
 const ACTIVE_OR_SENT_STATUSES: WhatsAppMessageStatus[] = [
   'queued',
   'dispatching',
@@ -292,6 +351,95 @@ function fmtIstShortDate(val?: any): string {
 }
 
 export class WhatsAppService {
+  /** Post-commit only; never roll back a recorded payment because of WhatsApp. */
+  static async notifyFullyPaidInvoices(result: any): Promise<Array<{ invoiceId: string; status: string; failureReason?: string }>> {
+    if (result?._idempotent || !result?.fullyPaidInvoiceIds?.length) return [];
+    const outcomes: Array<{ invoiceId: string; status: string; failureReason?: string }> = [];
+    for (const invoiceId of result.fullyPaidInvoiceIds) {
+      try {
+        outcomes.push({ invoiceId, ...await this.sendFullyPaidConfirmation(invoiceId, result.payment) });
+      } catch {
+        outcomes.push({ invoiceId, status: 'failed', failureReason: 'Payment saved. WhatsApp notification could not be completed; check delivery log.' });
+      }
+    }
+    return outcomes;
+  }
+
+  private static async sendFullyPaidConfirmation(invoiceId: string, payment: any) {
+    const settings = await this.getGlobalAutomationSettings();
+    if (!settings.sendPaymentConfirmation) return { status: 'disabled_by_admin' };
+    const ctx = await this.prepareInvoiceContext(invoiceId, {});
+    if (ctx.invoice.status === 'cancelled' || ctx.invoice.paymentStatus !== 'paid' || ctx.creditRupees !== 0) return { status: 'skipped_not_paid' };
+    // Honor current farmer consent, not only the original invoice snapshot.
+    const currentFarmer: any = await ShopFarmer.findById(ctx.invoice.farmerId).select('whatsappOptIn').lean();
+    if (!currentFarmer?.whatsappOptIn) return { status: 'skipped_not_opted_in' };
+    const phone = formatWaPhone(ctx.phoneNumber);
+    if (!phone) return { status: 'skipped_invalid_phone' };
+    const allocation = (payment.invoiceAllocations || []).find((a: any) => String(a.invoiceId) === invoiceId);
+    if (!allocation || !(allocation.allocatedAmountPaise > 0)) return { status: 'skipped_not_allocated' };
+    const cfg = getWhatsAppRuntimeConfig();
+    const dispatchKey = `invoice_payment_received:${invoiceId}:${payment._id}`;
+    // Deterministic Mongo _id also protects against duplicates on databases without the dispatchKey index.
+    const _id = new mongoose.Types.ObjectId(crypto.createHash('sha256').update(dispatchKey).digest('hex').slice(0, 24));
+    const values = [
+      String(ctx.customerName), String(ctx.invoice.invoiceNumber || invoiceId),
+      fromPaise(allocation.allocatedAmountPaise).toFixed(2), fmtIstShortDate(payment.createdAt),
+      String(payment.method || 'Not recorded'), ctx.totalRupees.toFixed(2),
+    ];
+    let job: any;
+    try {
+      job = await WhatsAppMessage.create({
+        _id, dispatchKey, farmerId: String(ctx.invoice.farmerId), farmerName: ctx.customerName,
+        customerType: ctx.invoice.customerType, phoneNumber: ctx.phoneNumber,
+        direction: 'outbound', messageType: 'payment_confirmation', referenceId: ctx.invoice._id,
+        invoiceNumber: ctx.invoice.invoiceNumber, autoTriggered: true, consentVerified: true,
+        templateName: PAYMENT_CONFIRMATION_TEMPLATE, templateLanguage: 'en', templateCategory: 'UTILITY',
+        status: 'dispatching', canRetrySafely: false, pdfIncluded: false, pdfGenerated: false,
+        payload: { paymentId: String(payment._id), allocatedAmountPaise: allocation.allocatedAmountPaise },
+        content: PAYMENT_CONFIRMATION_BODY.replace(/{{(\d+)}}/g, (_, n) => values[Number(n) - 1]),
+        statusTimeline: [{ status: 'dispatching', at: new Date(), source: 'auto' }],
+      });
+    } catch (err: any) {
+      if (err?.code !== 11000) throw err;
+      const existing: any = await WhatsAppMessage.findById(_id).lean();
+      return { status: String(existing?.status || 'dispatching'), failureReason: existing?.failureReason };
+    }
+    const finish = async (status: WhatsAppMessageStatus, failureReason?: string, providerMessageId?: string) => {
+      job.status = status;
+      job.failureReason = failureReason;
+      job.ambiguousFailure = status === 'ambiguous_review_required';
+      job.canRetrySafely = false; // Never re-post the payment or retry this job automatically.
+      job.providerMessageId = providerMessageId;
+      if (providerMessageId) job.sentAt = new Date();
+      else job.failedAt = new Date();
+      job.statusTimeline.push({ status, at: new Date(), source: 'api', note: failureReason });
+      await job.save();
+      return { status, failureReason };
+    };
+    if (!cfg.configured || !cfg.wabaId || cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID || cfg.wabaId === SANDBOX_TEST_WABA_ID) {
+      return finish('failed', 'Live Meta credentials required for payment confirmation.');
+    }
+    const templates = await this.fetchMetaGraphGet(`${encodeURIComponent(cfg.wabaId)}/message_templates?name=${PAYMENT_CONFIRMATION_TEMPLATE}&fields=name,language,status,category,components&limit=100`, cfg.token, cfg.graphVersion);
+    if (!templates.ok || !templates.data?.data?.some(matchesPaymentConfirmationTemplate)) {
+      return finish('failed', 'Payment saved. Approved English payment-received Utility template with matching text is required.');
+    }
+    try {
+      const response = await fetch(`https://graph.facebook.com/${cfg.graphVersion}/${cfg.phoneNumberId}/messages`, {
+        method: 'POST', headers: { Authorization: `Bearer ${cfg.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phone, type: 'template',
+          template: { name: PAYMENT_CONFIRMATION_TEMPLATE, language: { code: 'en' },
+            components: [{ type: 'body', parameters: values.map(text => ({ type: 'text', text })) }] } }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data: any = await response.json().catch(() => null);
+      if (response.ok && data?.messages?.[0]?.id) return finish('sent', undefined, String(data.messages[0].id));
+      if (response.status >= 400 && response.status < 500 && data?.error) return finish('failed', `Meta rejected payment confirmation (HTTP ${response.status}).`);
+      return finish('ambiguous_review_required', 'Meta outcome uncertain. Verify in WhatsApp; do not resend automatically.');
+    } catch {
+      return finish('ambiguous_review_required', 'Network outcome uncertain. Verify in WhatsApp; do not resend automatically.');
+    }
+  }
+
   static isConfigured(): boolean {
     return getWhatsAppRuntimeConfig().configured;
   }
@@ -316,6 +464,7 @@ export class WhatsAppService {
   }
 
   static async getSafeConfigSummaryWithDbState() {
+    const cfg = getWhatsAppRuntimeConfig();
     const base = this.getSafeConfigSummary();
     const canQuery =
       mongoose.connection.readyState === 1 ||
@@ -339,7 +488,11 @@ export class WhatsAppService {
       status: resolvedStatus,
       metaTokenStatus,
       metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
-      metaTemplateVerifiedApproved: Boolean(globalDoc?.metaTemplateVerifiedApproved),
+      metaTemplateVerifiedApproved: isVerifiedInvoiceTemplate(
+        globalDoc,
+        String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
+        String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en')
+      ),
       metaTemplateVerifiedName: globalDoc?.metaTemplateVerifiedName || null,
       metaTemplateVerifiedLanguage: globalDoc?.metaTemplateVerifiedLanguage || null,
       metaTemplateStatus: globalDoc?.metaTemplateStatus || 'NOT_CHECKED',
@@ -376,10 +529,14 @@ export class WhatsAppService {
       autoSendInvoiceOnBilling: autoOn,
       sendPaymentConfirmation: payConfirm,
       requireCustomerConsent: globalDoc?.requireCustomerConsent !== undefined ? Boolean(globalDoc.requireCustomerConsent) : true,
-      utilityTemplateName: String(globalDoc?.utilityTemplateName || cfg.envTemplateName || 'kakatiya_invoice_utility'),
+      utilityTemplateName: String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
       utilityTemplateLanguage: String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en'),
       // Requires verified Meta Graph API APPROVED + compatible template status (never manually spoofed)
-      utilityTemplateApproved: Boolean(globalDoc?.metaTemplateVerifiedApproved),
+      utilityTemplateApproved: isVerifiedInvoiceTemplate(
+        globalDoc,
+        String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
+        String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en')
+      ),
       metaTemplateStatus: String(globalDoc?.metaTemplateStatus || 'NOT_CHECKED'),
       metaTokenStatus: cfg.configured ? String(globalDoc?.metaTokenStatus || 'not_checked') : 'unconfigured',
       metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
@@ -443,6 +600,7 @@ export class WhatsAppService {
         globalUpdates.metaTemplateVerifiedApproved = false;
         globalUpdates.utilityTemplateApproved = false;
         globalUpdates.metaTemplateStatus = 'NOT_CHECKED';
+        globalUpdates.metaTemplateVerifiedInvoiceLayout = '';
       }
     }
     if (body?.useDocumentCswFallback !== undefined) {
@@ -550,6 +708,9 @@ export class WhatsAppService {
       dateLabel: string;
       netPayable: string;
       paymentStatus: string;
+      paidAmount: string;
+      balanceDue: string;
+      paymentMode: string;
     };
     settings: ShopWhatsAppSettingsDTO;
   }): Promise<DispatchAttemptOutcome> {
@@ -588,7 +749,7 @@ export class WhatsAppService {
         canRetrySafely: true,
         dispatchMode: 'manual_fallback',
         failureReason:
-          'No approved Utility PDF template configured in Admin WhatsApp settings. Manual share & PDF download are ready.',
+          'Invoice PDF not sent: Admin must verify the approved Utility template with a real DOCUMENT header and the matching invoice body. A TEXT heading called Document (PDF) cannot attach files. Download and share the PDF manually until verified.',
       };
     }
 
@@ -637,15 +798,26 @@ export class WhatsAppService {
               },
               {
                 type: 'body',
-                parameters: [
-                  { type: 'text', text: params.templateParams.customerName },
-                  { type: 'text', text: params.templateParams.shopName },
-                  { type: 'text', text: params.templateParams.documentTitle },
-                  { type: 'text', text: params.templateParams.invoiceNumber },
-                  { type: 'text', text: params.templateParams.dateLabel },
-                  { type: 'text', text: params.templateParams.netPayable },
-                  { type: 'text', text: params.templateParams.paymentStatus },
-                ],
+                parameters: (isKakatiyaInvoiceTemplate(params.settings.utilityTemplateName)
+                  ? [
+                      params.templateParams.customerName,
+                      params.templateParams.invoiceNumber,
+                      params.templateParams.dateLabel,
+                      params.templateParams.netPayable,
+                      params.templateParams.paidAmount,
+                      params.templateParams.balanceDue,
+                      params.templateParams.paymentMode,
+                    ]
+                  : [
+                      params.templateParams.customerName,
+                      params.templateParams.shopName,
+                      params.templateParams.documentTitle,
+                      params.templateParams.invoiceNumber,
+                      params.templateParams.dateLabel,
+                      params.templateParams.netPayable,
+                      params.templateParams.paymentStatus,
+                    ]
+                ).map(text => ({ type: 'text', text })),
               },
             ],
           },
@@ -915,7 +1087,7 @@ export class WhatsAppService {
         manualShareText: ctx.manualShareText,
         waMeUrl: ctx.waMeUrl,
         message:
-          'Automatic invoice dispatch requires a Meta-verified APPROVED UTILITY PDF template. Run Check Meta Connection & Refresh Template Status first.',
+          'Invoice PDF not sent: Admin must verify the Utility template DOCUMENT header and matching invoice body. Run Check Meta Connection & Refresh Template Status. Manual PDF download and sharing remain available.',
       };
     }
 
@@ -1054,7 +1226,7 @@ export class WhatsAppService {
           consentVerified: Boolean(ctx.consent),
           pdfGenerated: true,
           pdfSizeBytes: pdfResult.buffer.length,
-          pdfIncluded: true,
+          pdfIncluded: false,
           usageInstructionsIncluded: ctx.usageInstructions.length > 0,
           content: ctx.manualShareText,
           status: 'dispatching',
@@ -1103,6 +1275,9 @@ export class WhatsAppService {
           dateLabel: fmtIstShortDate(ctx.invoice.createdAt),
           netPayable: Number(ctx.totalRupees || 0).toFixed(2),
           paymentStatus: String(ctx.invoice.paymentStatus || ctx.invoice.status || 'FINALIZED').toUpperCase(),
+          paidAmount: ctx.paidRupees.toFixed(2),
+          balanceDue: ctx.creditRupees.toFixed(2),
+          paymentMode: String(ctx.invoice.paymentDeferred && ctx.invoice.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : ctx.invoice.paymentMode || (ctx.invoice.billingMode === 'credit' ? 'Credit' : 'Not recorded')),
         },
         settings,
       });
@@ -1114,6 +1289,7 @@ export class WhatsAppService {
       jobDoc.templateLanguage = attempt.templateLanguage;
       jobDoc.templateCategory = attempt.templateName ? 'UTILITY' : undefined;
       jobDoc.mediaId = attempt.mediaId;
+      jobDoc.pdfIncluded = attempt.ok;
       jobDoc.ambiguousFailure = attempt.ambiguousFailure;
       jobDoc.canRetrySafely = attempt.canRetrySafely;
       jobDoc.metaErrorCode = attempt.metaErrorCode;
@@ -1241,6 +1417,9 @@ export class WhatsAppService {
         dateLabel: fmtIstShortDate(ctx.invoice.createdAt),
         netPayable: Number(ctx.totalRupees || 0).toFixed(2),
         paymentStatus: String(ctx.invoice.paymentStatus || ctx.invoice.status || 'FINALIZED').toUpperCase(),
+        paidAmount: ctx.paidRupees.toFixed(2),
+        balanceDue: ctx.creditRupees.toFixed(2),
+        paymentMode: String(ctx.invoice.paymentDeferred && ctx.invoice.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : ctx.invoice.paymentMode || (ctx.invoice.billingMode === 'credit' ? 'Credit' : 'Not recorded')),
       },
       settings,
     });
@@ -1251,7 +1430,8 @@ export class WhatsAppService {
     claimed.dispatchMode = attempt.dispatchMode;
     claimed.templateName = attempt.templateName;
     claimed.templateLanguage = attempt.templateLanguage;
-    claimed.mediaId = attempt.mediaId || claimed.mediaId;
+    claimed.mediaId = attempt.mediaId;
+    claimed.pdfIncluded = attempt.ok;
     claimed.pdfGenerated = true;
     claimed.pdfSizeBytes = pdfResult.buffer.length;
     claimed.ambiguousFailure = attempt.ambiguousFailure;
@@ -1502,7 +1682,7 @@ export class WhatsAppService {
     const cfg = getWhatsAppRuntimeConfig();
     const checkedAt = new Date();
     const settings = await this.getGlobalAutomationSettings();
-    const targetTemplateName = String(opts.templateName || settings.utilityTemplateName || 'kakatiya_invoice_utility').trim();
+    const targetTemplateName = String(opts.templateName || settings.utilityTemplateName || KAKATIYA_INVOICE_TEMPLATE).trim();
     const targetTemplateLang = String(settings.utilityTemplateLanguage || 'en').trim();
 
     if (!cfg.configured) {
@@ -1694,11 +1874,15 @@ export class WhatsAppService {
           const tplStatus = String(tpl.status || 'UNKNOWN').toUpperCase();
           const category = String(tpl.category || 'UTILITY').toUpperCase();
           const hasDocumentHeader = headerFormat === 'DOCUMENT';
+          const invoiceBodyMatches = isKakatiyaInvoiceTemplate(String(tpl.name))
+            ? matchesKakatiyaInvoiceBody(String(bodyComp?.text || ''))
+            : bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS;
           const invoiceCompatible =
             tplStatus === 'APPROVED' &&
             category === 'UTILITY' &&
             hasDocumentHeader &&
-            bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS;
+            bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS &&
+            invoiceBodyMatches;
 
           return {
             name: String(tpl.name),
@@ -1708,6 +1892,7 @@ export class WhatsAppService {
             headerFormat,
             hasDocumentHeader,
             bodyParamCount,
+            invoiceBodyMatches,
             bodyPreview: bodyComp?.text ? String(bodyComp.text).slice(0, 240) : '',
             rejectedReason: tpl.rejected_reason || undefined,
             invoicePayloadCompatible: invoiceCompatible,
@@ -1763,7 +1948,9 @@ export class WhatsAppService {
           const issues: string[] = [];
           if (matched.status !== 'APPROVED') issues.push(`Meta status is ${matched.status} (must be APPROVED)`);
           if (matched.category !== 'UTILITY') issues.push(`Category is ${matched.category} (recommended UTILITY)`);
-          if (!matched.hasDocumentHeader) issues.push(`Header is ${matched.headerFormat} (invoice PDF requires DOCUMENT)`);
+          if (!matched.hasDocumentHeader) issues.push(`Header is ${matched.headerFormat}; typing "Document (PDF)" as text does not attach a file. Edit the same Meta template, choose media type Document, upload a sample PDF and obtain approval`);
+          if (matched.language !== targetTemplateLang) issues.push(`Template language is ${matched.language}, expected ${targetTemplateLang}`);
+          if (!matched.invoiceBodyMatches) issues.push('Invoice body does not match the required template variable layout');
           if (matched.bodyParamCount !== INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS) {
             issues.push(`Template body defines ${matched.bodyParamCount} variables; invoice dispatch sends ${INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS}`);
           }
@@ -1778,7 +1965,8 @@ export class WhatsAppService {
             hasDocumentHeader: matched.hasDocumentHeader,
             bodyParamCount: matched.bodyParamCount,
             expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
-            invoicePayloadCompatible: matched.invoicePayloadCompatible,
+            invoiceBodyMatches: matched.invoiceBodyMatches,
+            invoicePayloadCompatible: matched.invoicePayloadCompatible && matched.language === targetTemplateLang,
             rejectedReason: matched.rejectedReason,
             compatibilityMessage: issues.length === 0
               ? `Verified APPROVED on Meta with DOCUMENT header and ${matched.bodyParamCount} invoice body parameters.`
@@ -1808,7 +1996,9 @@ export class WhatsAppService {
         ? 'verified'
         : 'partial_error';
 
-    const verifiedInvoiceApproval = Boolean(templateCheck.approved && templateCheck.invoicePayloadCompatible);
+    const verifiedInvoiceApproval = Boolean(tokenValid && phoneCheck.ok && wabaCheck.ok && templateCheck.approved && templateCheck.invoicePayloadCompatible);
+    // A diagnostics query for a different template (e.g. sandbox hello_world) must not change invoice approval.
+    const checkingConfiguredInvoice = targetTemplateName === settings.utilityTemplateName;
     const snapshot = {
       checkedAt: checkedAt.toISOString(),
       overallStatus,
@@ -1839,11 +2029,15 @@ export class WhatsAppService {
           alertType: 'whatsapp_global',
           metaTokenStatus: tokenValid ? 'verified' : 'auth_failed',
           metaLastCheckedAt: checkedAt,
-          metaTemplateVerifiedApproved: verifiedInvoiceApproval,
-          utilityTemplateApproved: verifiedInvoiceApproval,
-          metaTemplateVerifiedName: verifiedInvoiceApproval ? templateCheck.name : '',
-          metaTemplateVerifiedLanguage: verifiedInvoiceApproval ? templateCheck.language : '',
-          metaTemplateStatus: templateCheck.status,
+          ...(checkingConfiguredInvoice ? {
+            metaTemplateVerifiedApproved: verifiedInvoiceApproval,
+            utilityTemplateApproved: verifiedInvoiceApproval,
+            metaTemplateVerifiedName: verifiedInvoiceApproval ? templateCheck.name : '',
+            metaTemplateVerifiedLanguage: verifiedInvoiceApproval ? templateCheck.language : '',
+            metaTemplateVerifiedInvoiceLayout: verifiedInvoiceApproval && isKakatiyaInvoiceTemplate(targetTemplateName)
+              ? KAKATIYA_INVOICE_LAYOUT : '',
+            metaTemplateStatus: templateCheck.status,
+          } : {}),
           metaDiagnosticsSnapshot: {
             checkedAt: snapshot.checkedAt,
             overallStatus: snapshot.overallStatus,
@@ -1952,6 +2146,12 @@ export class WhatsAppService {
       );
     }
 
+    if (isKakatiyaInvoiceTemplate(cleanTemplateName) && !matched.invoicePayloadCompatible) {
+      throw Object.assign(new Error('Invoice test requires approved DOCUMENT header and matching invoice body.'), {
+        statusCode: 409, code: 'INVOICE_TEMPLATE_INCOMPATIBLE',
+      });
+    }
+
     const components: any[] = [];
     let mediaId: string | undefined;
     let pdfSizeBytes: number | undefined;
@@ -1982,15 +2182,10 @@ export class WhatsAppService {
     }
 
     if (matched.bodyParamCount > 0) {
-      const syntheticVars = [
-        'Sandbox Owner Test',
-        'KAKATIYA AQUA NEEDS',
-        'SANDBOX TEST INVOICE',
-        'SANDBOX-001',
-        fmtIstShortDate(new Date()),
-        '100.00',
-        'TEST_ONLY',
-      ];
+      const syntheticVars = isKakatiyaInvoiceTemplate(cleanTemplateName)
+        ? ['Sandbox Owner Test', 'SANDBOX-001', fmtIstShortDate(new Date()), '100.00', '60.00', '40.00', 'Mixed']
+        : ['Sandbox Owner Test', 'KAKATIYA AQUA NEEDS', 'SANDBOX TEST INVOICE', 'SANDBOX-001',
+           fmtIstShortDate(new Date()), '100.00', 'TEST_ONLY'];
       components.push({
         type: 'body',
         parameters: Array.from({ length: matched.bodyParamCount }, (_, idx) => ({

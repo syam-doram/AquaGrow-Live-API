@@ -545,7 +545,7 @@ test('Walk-in cash sales skip credit approval & block credit; cheques & agreemen
     category: 'Feed',
     hsnCode: '230990',
     baseStockUnit: 'kg',
-    packSize: 25,
+    packSize: 1,
     batchTracking: true,
     mrp: 1500,
     mrpPaise: 150000,
@@ -669,6 +669,42 @@ test('Walk-in cash sales skip credit approval & block credit; cheques & agreemen
     approvedLimitPaise: 300000,
     actorId: 'owner_1',
   });
+  // Pay Later preserves cash pricing, records no upfront cash, and settles the same invoice.
+  const delayed = await createSaleInvoice({
+    farmerId: String(farmerId), billingMode: 'cash', payLater: true,
+    items: [{ productId: String(feedId), quantity: 1 }],
+    payment: { method: 'Credit', amountPaise: 0 }, createdBy: 'billing_1',
+  });
+  assert.equal(delayed.invoice.billingMode, 'cash');
+  assert.equal(delayed.invoice.paymentDeferred, true);
+  assert.equal(delayed.invoice.paymentStatus, 'unpaid');
+  assert.equal(delayed.invoice.status, 'finalized');
+  assert.equal(delayed.invoice.paidAmountPaise, 0);
+  assert.equal(delayed.payments.length, 0);
+  assert.equal(store.farmers.get(String(farmerId)).totalCreditPaise, 120000);
+  const firstPart = await recordPaymentOrCreditCollection({
+    invoiceId: String(delayed.invoice._id), amountPaise: 40000, method: 'UPI',
+    details: { transactionId: 'TEST-PART' }, createdBy: 'billing_1',
+  });
+  assert.equal(firstPart.invoice.paymentStatus, 'partial');
+  assert.deepEqual(firstPart.fullyPaidInvoiceIds, []);
+  const finalPart = await recordPaymentOrCreditCollection({
+    invoiceId: String(delayed.invoice._id), amountPaise: 80000, method: 'UPI',
+    details: { transactionId: 'TEST-FINAL' }, createdBy: 'billing_1',
+    idempotencyKey: 'test-pay-later-final',
+  });
+  assert.equal(finalPart.invoice.paymentStatus, 'paid');
+  assert.equal(finalPart.invoice.paymentMode, 'UPI');
+  assert.equal(finalPart.invoice.creditAmountPaise, 0);
+  assert.deepEqual(finalPart.fullyPaidInvoiceIds, [String(delayed.invoice._id)]);
+  assert.equal(store.farmers.get(String(farmerId)).totalCreditPaise, 0);
+  const replay = await recordPaymentOrCreditCollection({
+    invoiceId: String(delayed.invoice._id), amountPaise: 80000, method: 'UPI',
+    idempotencyKey: 'test-pay-later-final', createdBy: 'billing_1',
+  });
+  assert.equal(replay._idempotent, true);
+  assert.deepEqual(replay.fullyPaidInvoiceIds, []);
+
   const creditBill = await createSaleInvoice({
     farmerId: String(farmerId),
     items: [{ productId: String(feedId), quantity: 2 }], // ₹2,400 within ₹3,000 limit

@@ -51,6 +51,7 @@ import {
   updateFarmerCreditApproval,
 } from '../services/farmerCreditService.js';
 import { recordPaymentOrCreditCollection } from '../services/billingService.js';
+import { WhatsAppService } from '../services/whatsappService.js';
 import { buildFarmerPurchaseHistory } from '../services/purchaseHistoryService.js';
 import { generatePurchaseHistoryPdfBuffer } from '../services/purchaseHistoryPdfService.js';
 import {
@@ -1184,7 +1185,8 @@ router.post('/:id/payments', requirePermission('farmers:credit:manage'), async (
       createdBy: req.user.id,
     });
 
-    res.status(result._idempotent ? 200 : 201).json({ success: true, ...result });
+    const paymentConfirmation = await WhatsAppService.notifyFullyPaidInvoices(result);
+    res.status(result._idempotent ? 200 : 201).json({ success: true, ...result, invoice: result.invoice ? serializeInvoices([result.invoice], req.user?.role)[0] : null, paymentConfirmation });
   } catch (err) {
     sendErpError(res, err, '[shopFarmers payments POST]');
   }

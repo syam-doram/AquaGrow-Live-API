@@ -498,7 +498,7 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
   t.mock.method(WhatsAppWebhookEvent, 'find', () => wrapQuery(deepClone(store.waWebhookEvents)));
 
   // Mock Meta Graph API transport cleanly (records all calls & switches behavior by scenario)
-  let metaScenario: 'ok' | '4xx' | 'timeout' | '502' | 'auth_fail' | 'tpl_pending' = 'ok';
+  let metaScenario: 'ok' | '4xx' | 'timeout' | '502' | 'auth_fail' | 'tpl_pending' | 'tpl_text' | 'tpl_wrong_body' | 'tpl_wrong_language' = 'ok';
   let mediaCounter = 0;
   let wamidCounter = 0;
   const metaCalls: Array<{ url: string; method: string; bodyText?: string }> = [];
@@ -559,12 +559,29 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
                 name: 'kakatiya_invoice_utility',
                 status: metaScenario === 'tpl_pending' ? 'PENDING' : 'APPROVED',
                 category: 'UTILITY',
-                language: 'en',
+                language: metaScenario === 'tpl_wrong_language' ? 'en_US' : 'en',
                 components: [
-                  { type: 'HEADER', format: 'DOCUMENT' },
+                  metaScenario === 'tpl_text'
+                    ? { type: 'HEADER', format: 'TEXT', text: 'Document (PDF)' }
+                    : { type: 'HEADER', format: 'DOCUMENT' },
                   {
                     type: 'BODY',
-                    text: 'Dear {{1}}, thank you for choosing {{2}}. Attached {{3}} #{{4}} dated {{5}}. Total ₹{{6}} ({{7}}).',
+                    text: metaScenario === 'tpl_wrong_body'
+                      ? 'Dear {{1}}, thank you for choosing {{2}}. Attached {{3}} #{{4}} dated {{5}}. Total ₹{{6}} ({{7}}).'
+                      : `Dear {{1}},
+
+Thank you for your purchase from KAKATIYA AQUA NEEDS.
+
+Invoice Number: {{2}}
+Invoice Date: {{3}}
+Total Amount: Rs. {{4}}
+Paid Amount: Rs. {{5}}
+Balance Due: Rs. {{6}}
+Payment Mode: {{7}}
+
+Please find your invoice attached as a PDF.
+
+For any invoice-related queries, please contact us.`,
                   },
                 ],
               },
@@ -742,6 +759,17 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     assert.equal(updSettings.data.autoSendInvoiceOnBilling, true);
     assert.equal(updSettings.data.utilityTemplateApproved, false);
 
+    // An approved *text* heading is not document attachment capability.
+    for (const scenario of ['tpl_text', 'tpl_wrong_body', 'tpl_wrong_language'] as const) {
+      metaScenario = scenario;
+      const incompatible = await callApi(ownerToken, 'GET', '/api/whatsapp/meta/diagnostics');
+      assert.equal(incompatible.data.checks.template.approved, true);
+      assert.equal(incompatible.data.checks.template.invoicePayloadCompatible, false);
+      assert.equal((await callApi(ownerToken, 'GET', '/api/whatsapp/settings')).data.utilityTemplateApproved, false);
+    }
+    assert.equal(metaCalls.length, 0);
+    metaScenario = 'ok';
+
     // Run Meta Diagnostics -> verifies token, phone, WABA, webhook subscription & kakatiya_invoice_utility -> sets utilityTemplateApproved=true
     const diagVerifyRes = await callApi(ownerToken, 'GET', '/api/whatsapp/meta/diagnostics');
     assert.equal(diagVerifyRes.status, 200);
@@ -784,6 +812,17 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     assert.equal(sentMsgPayload.template.name, 'kakatiya_invoice_utility');
     assert.equal(sentMsgPayload.template.components[0].parameters[0].type, 'document');
     assert.equal(sentMsgPayload.template.components[0].parameters[0].document.id, 'media-sandbox-1');
+    const bodyValues = sentMsgPayload.template.components[1].parameters.map((param: any) => param.text);
+    assert.deepEqual(bodyValues, [
+      'రామారావు (Ramarao Aquaculture)',
+      billAutoOk.data.invoiceNumber,
+      new Date(billAutoOk.data.createdAt).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }),
+      (billAutoOk.data.totalAmountPaise / 100).toFixed(2),
+      (billAutoOk.data.paidAmountPaise / 100).toFixed(2),
+      (billAutoOk.data.creditAmountPaise / 100).toFixed(2),
+      'Cash',
+    ]);
+    assert.equal(billAutoOk.data.whatsappDelivery.pdfIncluded, true);
 
     // 9. Duplicate-send protection (both sequential manual send and parallel calls on bill1)
     const dupManual = await callApi(staffToken, 'POST', `/api/whatsapp/invoices/${billAutoOk.data._id}`, {});
@@ -901,12 +940,20 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     assert.equal(bill4xx.data.whatsappDelivery.canRetrySafely, true);
     assert.equal(bill4xx.data.whatsappDelivery.ambiguousFailure, false);
     assert.equal(bill4xx.data.whatsappDelivery.metaErrorCode, '131026');
+    assert.equal(bill4xx.data.whatsappDelivery.pdfIncluded, false);
 
     metaScenario = 'ok';
     const safeRetryRes = await callApi(staffToken, 'POST', `/api/whatsapp/invoices/${bill4xx.data._id}/retry`, {});
     assert.equal(safeRetryRes.status, 200);
     assert.equal(safeRetryRes.data.status, 'sent');
     assert.equal(safeRetryRes.data.retryCount, 1);
+    assert.equal(safeRetryRes.data.pdfIncluded, true);
+    assert.deepEqual(JSON.parse(metaCalls.at(-1)?.bodyText || '{}').template.components[1].parameters.map((p: any) => p.text).slice(3), [
+      (bill4xx.data.totalAmountPaise / 100).toFixed(2),
+      (bill4xx.data.paidAmountPaise / 100).toFixed(2),
+      (bill4xx.data.creditAmountPaise / 100).toFixed(2),
+      'Cash',
+    ]);
 
     // 12. Ambiguous timeout locks auto/normal retry (409 AMBIGUOUS_SEND_LOCKED) until explicit Admin override
     metaScenario = 'timeout';

@@ -61,7 +61,7 @@ const WhatsAppMessageSchema = new mongoose.Schema(
     direction:                 { type: String, enum: ['outbound', 'inbound'], default: 'outbound' },
     messageType: {
       type: String,
-      enum: ['invoice', 'expiry_alert', 'payment_reminder', 'thank_you', 'dosage_instructions', 'sandbox_test', 'account_welcome', 'culture_agreement'],
+      enum: ['invoice', 'expiry_alert', 'payment_reminder', 'payment_confirmation', 'thank_you', 'dosage_instructions', 'sandbox_test', 'account_welcome', 'culture_agreement'],
     },
     referenceId:               { type: mongoose.Schema.Types.ObjectId },
     invoiceNumber:             { type: String },
@@ -152,12 +152,13 @@ const WhatsAppAlertSettingSchema = new mongoose.Schema(
     autoSendInvoiceOnBilling:      { type: Boolean, default: false }, // STRICTLY disabled by default
     sendPaymentConfirmation:       { type: Boolean, default: false },
     requireCustomerConsent:        { type: Boolean, default: true },
-    utilityTemplateName:           { type: String, default: 'kakatiya_invoice_utility' },
+    utilityTemplateName:           { type: String, default: 'kakatiya_invoice_pdf_utility' },
     utilityTemplateLanguage:       { type: String, default: 'en' },
     utilityTemplateApproved:       { type: Boolean, default: false },
     metaTemplateVerifiedApproved:  { type: Boolean, default: false },
     metaTemplateVerifiedName:      { type: String, default: '' },
     metaTemplateVerifiedLanguage:  { type: String, default: '' },
+    metaTemplateVerifiedInvoiceLayout: { type: String, default: '' },
     metaTemplateStatus:            { type: String, default: 'NOT_CHECKED' },
     metaTokenStatus: {
       type: String,

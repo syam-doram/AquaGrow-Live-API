@@ -894,6 +894,7 @@ const InvoiceSchema = new mongoose.Schema({
   hasMissingCostBatches: { type: Boolean },   // redacted for non-financial staff
   paymentMode: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'] },
   billingMode: { type: String, enum: ['cash', 'credit'] },
+  paymentDeferred: { type: Boolean, default: false },
   paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded', 'cancelled'], default: 'unpaid' },
   status: { type: String, enum: ['draft', 'finalized', 'paid', 'cancelled'], default: 'draft' },
   customerAcknowledgement: {

@@ -541,6 +541,12 @@ router.get('/', requirePermission('sales:view'), async (req: any, res) => {
     if (req.query.status) filter.status = req.query.status;
     if (req.query.customerType) filter.customerType = req.query.customerType;
     if (req.query.customerCategory) filter.customerCategory = req.query.customerCategory;
+    if (req.query.paymentStatus) {
+      const statuses = String(req.query.paymentStatus).split(',');
+      if (!statuses.every(s => ['unpaid', 'partial', 'paid'].includes(s))) return res.status(400).json({ error: 'Invalid payment status filter' });
+      filter.paymentStatus = { $in: statuses };
+      filter.status = { $ne: 'cancelled' };
+    }
     if (req.query.paymentMode) {
       const mode = String(req.query.paymentMode).trim();
       filter.paymentMode = mode;
@@ -767,6 +773,7 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
     } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
+      payLater: req.body.payLater === true,
       customerType,
       customerCategory,
       billingMode,
@@ -832,7 +839,8 @@ router.post('/:id/payments', requirePermission('sales:create'), async (req: any,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
     });
-    res.status(result._idempotent ? 200 : 201).json(result);
+    const paymentConfirmation = await WhatsAppService.notifyFullyPaidInvoices(result);
+    res.status(result._idempotent ? 200 : 201).json({ ...result, invoice: serializeInvoice(result.invoice, req.user?.role), paymentConfirmation });
   } catch (err) {
     sendErpError(res, err, '[sales payments POST]');
   }

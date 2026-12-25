@@ -329,7 +329,7 @@ export async function generateInvoicePdfBuffer(
       const custPlaceLine = [cust.village, cust.address].filter(Boolean).join(', ') || '—';
       const cultureLine = contract.culture ? `Culture: ${contract.culture.cultureId} (${contract.culture.cropType || ''})` : '';
 
-      const payModeLine = `Mode: ${String(inv.billingMode || 'cash').toUpperCase()} / ${inv.paymentMode || 'Cash'}`;
+      const payModeLine = `Mode: ${String(inv.billingMode || 'cash').toUpperCase()} / ${inv.paymentDeferred && inv.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : inv.paymentMode || 'Cash'}`;
       const payStatLine = `Status: ${String(inv.paymentStatus || inv.status || 'finalized').toUpperCase()}`;
       const paidPaise = inv.paidAmountPaise ?? Math.round(Number(inv.paidAmount || 0) * 100);
       const duePaise = inv.creditAmountPaise ?? Math.round(Number(inv.creditAmount || 0) * 100);
