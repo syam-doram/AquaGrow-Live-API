@@ -37,6 +37,7 @@ import {
   submitSupplierPurchaseInvoice,
 } from '../services/stockInwardService.js';
 import { sendErpError } from '../services/erpErrors.js';
+import { getPreviousReceivingBatches } from '../services/stockInwardBatchHistory.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -70,6 +71,18 @@ router.get('/history-pos', requirePermission('purchases:view'), async (req: any,
     res.json(await getPendingPurchaseOrdersForInward({ history: true, tenantId: req.user?.tenantId || 'shop', userRole: req.user?.role }));
   } catch (err) { sendErpError(res, err, '[stock-inward history-pos GET]'); }
 });
+
+// Prior printed batches for the selected PO product, including depleted history.
+router.get('/pos/:id/products/:productId/previous-batches',
+  requirePermission('purchases:view', 'purchases:receive'), async (req: any, res) => {
+    try {
+      const rows = await getPreviousReceivingBatches(req.user?.tenantId || 'shop', req.params.id, req.params.productId);
+      res.set('Cache-Control', 'no-store');
+      res.json(rows);
+    } catch (err) {
+      sendErpError(res, err, '[stock-inward previous-batches GET]');
+    }
+  });
 
 // Staff-only receiving workspace: operational shipment details and reported costs.
 // Never call financial logistics expense/payment handlers from these routes.
