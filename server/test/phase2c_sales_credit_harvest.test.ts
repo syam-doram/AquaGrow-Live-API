@@ -426,6 +426,10 @@ function createPhase2cHarness(t: any) {
     return out;
   });
 
+  t.mock.method(StockMovement, 'find', (filter: any = {}) => wrapQuery(store.stockmovements.filter(m => {
+    const at = new Date(m.createdAt).getTime();
+    return !filter.createdAt || (at >= Number(filter.createdAt.$gte) && at < Number(filter.createdAt.$lt));
+  })));
   t.mock.method(StockMovement, 'create', async (docs: any[], opts?: any) => {
     const createdIds = new Set<string>();
     const out = docs.map((d) => {
@@ -1153,6 +1157,25 @@ test('DayClose computes expected cash from sales/recoveries/refunds/expenses and
   const prevJson = await prevRes.json();
   assert.equal(prevJson.cashSalesPaise, 100000);
 
+  const stockPreviewRes = await fetch(`${baseUrl}/api/shop/dayclose/stock-preview?date=${dateKey}`, { headers: { Authorization: `Bearer ${mgrToken}` } });
+  assert.equal(stockPreviewRes.status, 200);
+  const stockPreview = await stockPreviewRes.json();
+  assert.equal(stockPreview.rows[0].expectedQty, 100);
+  // Any intervening inventory movement invalidates an old preview.
+  store.products.get(String(prodId)).stockQuantity = 99;
+  const staleRes = await fetch(`${baseUrl}/api/shop/dayclose`, {
+    method: 'POST', headers: { Authorization: `Bearer ${mgrToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ date: dateKey, physicalCount: { [String(prodId)]: 100 }, stockRevision: stockPreview.revision }),
+  });
+  assert.equal(staleRes.status, 409);
+  assert.equal((await staleRes.json()).code, 'DAYCLOSE_STOCK_CHANGED');
+  store.products.get(String(prodId)).stockQuantity = 100;
+  const missingRes = await fetch(`${baseUrl}/api/shop/dayclose`, {
+    method: 'POST', headers: { Authorization: `Bearer ${mgrToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ date: dateKey, physicalCount: {}, stockRevision: stockPreview.revision }),
+  });
+  assert.equal(missingRes.status, 400);
+
   // Submit DayClose: opening ₹500 (50,000) + cashSales ₹1,000 (100,000) + cashRec ₹400 (40,000)
   // - cashRefund ₹150 (15,000) - cashExpense ₹250 (25,000) = expected ₹1,500 (150,000)
   // Actual counted ₹1,450 (145,000) => variance -₹50 (-5,000)
@@ -1162,9 +1185,7 @@ test('DayClose computes expected cash from sales/recoveries/refunds/expenses and
     body: JSON.stringify({
       date: dateKey,
       physicalCount: { [String(prodId)]: 100 },
-      openingSnapshot: { [String(prodId)]: 100 },
-      receiptSnapshot: {},
-      salesSnapshot: {},
+      stockRevision: stockPreview.revision,
       openingCash: 500,
       actualCashBalance: 1450,
       dailyExpenses: [
@@ -1180,6 +1201,14 @@ test('DayClose computes expected cash from sales/recoveries/refunds/expenses and
   assert.equal(dcCreated.cashVariancePaise, -5000);
   assert.equal(dcCreated.authorizedExpensesPaise, 35000);
   assert.equal(dcCreated.status, 'pending');
+  store.products.get(String(prodId)).stockQuantity = 90;
+  const frozenRes = await fetch(`${baseUrl}/api/shop/dayclose/stock-history?date=${dateKey}`, { headers: { Authorization: `Bearer ${mgrToken}` } });
+  assert.equal(frozenRes.status, 200);
+  const frozen = await frozenRes.json();
+  assert.equal(frozen.rows[0].expectedQty, 100);
+  assert.equal(frozen.rows[0].actualQty, 100);
+  assert.equal(frozen.rows[0].approvedSellingRatePaise, undefined);
+  store.products.get(String(prodId)).stockQuantity = 100;
 
   // Approve -> duplicate submit blocked (409) -> reopen with mandatory reason -> resubmit allowed (200)
   const appRes = await fetch(`${baseUrl}/api/shop/dayclose/${dcCreated._id}/approve`, {
@@ -1220,6 +1249,7 @@ test('DayClose computes expected cash from sales/recoveries/refunds/expenses and
     body: JSON.stringify({
       date: dateKey,
       physicalCount: { [String(prodId)]: 100 },
+      stockRevision: stockPreview.revision,
       openingCash: 500,
       actualCashBalance: 1500,
       dailyExpenses: [{ category: 'tea_snacks', description: 'Shop tea', amount: 250, paidFromCash: true }],

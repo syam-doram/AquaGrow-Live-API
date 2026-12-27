@@ -15,6 +15,7 @@ import { SaleReturn } from '../models/saleReturn.js';
 import { SequenceCounter } from '../models/sequenceCounter.js';
 import { ShopGeneralExpense } from '../models/shopGeneralExpense.js';
 import { ShopPayrollPayment, ShopPayrollRecord, ShopSalaryAdvance } from '../models/shopPayroll.js';
+import { StockMovement } from '../models/stockMovement.js';
 import { Supplier } from '../models/supplier.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { approveAccountOpeningBalance, getCashBankDashboardSummary } from '../services/cashBankService.js';
@@ -245,6 +246,7 @@ function createPhase6Harness(t: any) {
 
   bindMapModel(Supplier, store.suppliers, { withSaveOnFind: true });
   bindMapModel(Product, store.products, { withSaveOnFind: true });
+  t.mock.method(StockMovement, 'find', () => wrapQuery([]));
   bindMapModel(Batch, store.batches, { withSaveOnFind: true });
   bindMapModel(PurchaseOrder, store.purchaseOrders, { withSaveOnFind: true });
   bindMapModel(GoodsReceipt, store.goodsReceipts, { withSaveOnFind: true });
@@ -512,6 +514,7 @@ test('Phase 6.2: Reconciliation Queue RBAC, Cutoff Double-Count Block, Idempoten
 });
 
 test('Phase 6.3: Reclassified Logistics Exclusion, MRP Fallback Sync & DayClose Denominations Validation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T12:00:00Z') });
   const store = createPhase6Harness(t);
   const tokens = makeTokens();
 
@@ -563,13 +566,17 @@ test('Phase 6.3: Reclassified Logistics Exclusion, MRP Fallback Sync & DayClose 
   assert.equal(syncedProd.latestReceivedMrpPaise, 312000);
   assert.equal(syncedProd.taxVerified, false);
 
+  const stockPreviewRes = await fetch(`${baseUrl}/api/shop/dayclose/stock-preview?date=2026-12-18`, {headers: {Authorization: `Bearer ${tokens.billingStaff}`}});
+  assert.equal(stockPreviewRes.status, 200);
+  const stockPreview = await stockPreviewRes.json();
   // 3. DayClose denomination normalization populates both canonical Mongoose keys and UI aliases cleanly
   const dcRes = await fetch(`${baseUrl}/api/shop/dayclose`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.billingStaff}` },
     body: JSON.stringify({
       date: '2026-12-18',
-      physicalCount: {},
+      physicalCount: Object.fromEntries(stockPreview.rows.map((row: any) => [row.productId, row.expectedQty])),
+      stockRevision: stockPreview.revision,
       openingCash: 1000,
       denominations: [{ denominationPaise: 50000, denominationLabel: '₹500', count: 2 }],
     }),

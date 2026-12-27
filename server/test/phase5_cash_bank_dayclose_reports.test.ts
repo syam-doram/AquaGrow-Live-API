@@ -437,6 +437,7 @@ function createPhase5Harness(t: any) {
     return wrapQuery(attachSave(store.batches, b));
   });
 
+  t.mock.method(StockMovement, 'find', (filter: any = {}) => wrapQuery(store.stockMovements.filter(m => matchesFilter(m, filter))));
   t.mock.method(StockMovement, 'create', async (docs: any) => {
     const arr = Array.isArray(docs) ? docs : [docs];
     for (const d of arr) store.stockMovements.push(deepClone(d));
@@ -1288,6 +1289,7 @@ test('Phase 5.3: Supplier Payments, Advance Allocation (No 2nd Outflow), Unclear
 });
 
 test('Phase 5.4: Upgraded DayClose Lifecycle, Historical Snapshot Preservation, RBAC & All 10 Reports Parity', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T12:00:00Z') });
   const store = createPhase5Harness(t);
   const tokens = makeTokens();
 
@@ -1384,13 +1386,18 @@ test('Phase 5.4: Upgraded DayClose Lifecycle, Historical Snapshot Preservation, 
   assert.equal(staffPrev.authorizedCashOutflowsPaise, 40000);
   assert.equal(staffPrev.expectedClosingWithSuggestedOpeningPaise, 410000); // 3000 + 1500 - 400 = 4100
 
+  const stockPreviewRes = await fetch(`${baseUrl}/api/shop/dayclose/stock-preview?date=${todayKey}`, {headers: {Authorization: `Bearer ${tokens.billingStaff}`}});
+  assert.equal(stockPreviewRes.status, 200);
+  const stockPreview = await stockPreviewRes.json();
+  const physicalCount = Object.fromEntries(stockPreview.rows.map((row: any) => [row.productId, row.expectedQty]));
   // 2. Submitting DayClose with variance and NO reason -> 400 CASH_VARIANCE_REASON_REQUIRED
   const badDc = await fetch(`${baseUrl}/api/shop/dayclose`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.billingStaff}` },
     body: JSON.stringify({
       date: todayKey,
-      physicalCount: {},
+      physicalCount,
+      stockRevision: stockPreview.revision,
       openingCashPaise: 300000,
       denominations: [{ denominationPaise: 50000, denominationLabel: '₹500', count: 8 }], // Rs 4,000 (-100 shortage)
     }),
@@ -1404,7 +1411,8 @@ test('Phase 5.4: Upgraded DayClose Lifecycle, Historical Snapshot Preservation, 
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokens.billingStaff}` },
     body: JSON.stringify({
       date: todayKey,
-      physicalCount: {},
+      physicalCount,
+      stockRevision: stockPreview.revision,
       openingCashPaise: 300000,
       denominations: [{ denominationPaise: 50000, denominationLabel: '₹500', count: 8 }],
       cashVarianceReason: 'Loose change shortage',

@@ -956,6 +956,20 @@ const DayCloseSchema = new mongoose.Schema({
   tenantId: { type: String, default: 'shop', index: true },
   dateKey: { type: String, index: true }, // YYYY-MM-DD (IST/canonical date key)
   date: { type: Date, required: true },
+  stockSnapshotVersion: { type: Number },
+  stockSnapshotCapturedAt: { type: Date },
+  stockVarianceReason: { type: String },
+  stockSnapshot: {
+    type: [{
+      _id: false,
+      productId: { type: String, required: true },
+      productName: String, code: String, category: String, unit: String,
+      openingQty: Number, receivedQty: Number, soldQty: Number,
+      returnedQty: Number, supplierReturnQty: Number, damagedQty: Number,
+      adjustmentQty: Number, expectedQty: Number, actualQty: Number, variance: Number,
+    }],
+    default: undefined,
+  },
   openingSnapshot: { type: Map, of: Number }, // productId -> quantity
   receiptSnapshot: { type: Map, of: Number },
   salesSnapshot: { type: Map, of: Number },

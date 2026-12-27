@@ -4,7 +4,7 @@
  */
 import express from 'express';
 import mongoose from 'mongoose';
-import { DayClose, Invoice, Payment, Product, Batch } from '../db.js';
+import { DayClose, Invoice, Payment, Product } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
@@ -23,6 +23,7 @@ import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import { isFinancialAuthorized } from '../utils/serializer.js';
 import { getIstDateKey } from '../services/sequenceService.js';
 import { adjustFinancialAccountBalance } from '../services/cashBankService.js';
+import { buildDayCloseStockRows, countDayCloseStock, stockDateBounds, stockRevision, type DayCloseStockRow } from '../services/dayCloseStock.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 function isModelQueryable(model: any, method: string = 'find'): boolean {
@@ -416,6 +417,13 @@ async function normalize(doc: any) {
   obj.status = obj.status || (obj.isRejected ? 'rejected' : obj.isApproved ? 'approved' : 'pending');
   obj.submittedAt = obj.submittedAt ?? obj.createdAt;
 
+  if (obj.stockSnapshotVersion === 1 && Array.isArray(obj.stockSnapshot)) {
+    obj.variances = obj.stockSnapshot.map((r: DayCloseStockRow) => ({
+      productId: r.productId, productName: r.productName, unit: r.unit,
+      expectedQty: r.expectedQty, actualQty: r.actualQty, variance: r.variance,
+    }));
+    return obj;
+  }
   const variancesMap = toPlainNumberRecord(obj.variances);
   const physicalMap = toPlainNumberRecord(obj.physicalCount);
   const openingMap = toPlainNumberRecord(obj.openingSnapshot);
@@ -535,6 +543,76 @@ router.get('/preview', requirePermission('dayclose:submit'), async (req: any, re
   }
 });
 
+// Stock and cash keep separate response contracts. Staff history never serializes financial documents.
+function safeStockClose(doc: any) {
+  const d = typeof doc.toObject === 'function' ? doc.toObject() : doc;
+  return {
+    _id: d._id,
+    date: d.date,
+    dateKey: d.dateKey || new Date(d.date).toISOString().slice(0, 10),
+    status: d.isApproved ? 'approved' : d.isRejected ? 'rejected' : d.status || 'pending',
+    submittedByName: d.submittedByName || '',
+    capturedAt: d.stockSnapshotCapturedAt || null,
+    legacy: d.stockSnapshotVersion !== 1,
+    rows: d.stockSnapshotVersion === 1 ? d.stockSnapshot || [] : [],
+    stockVarianceReason: d.stockVarianceReason || '',
+    expectedCashBalancePaise: d.expectedCashBalancePaise,
+    actualCashBalancePaise: d.actualCashBalancePaise,
+    cashVariancePaise: d.cashVariancePaise,
+    denominations: d.denominations,
+    authorizedExpensesPaise: d.authorizedExpensesPaise,
+  };
+}
+async function getStockClose(dateKey: string) {
+  return DayClose.findOne({ $or: [{ dateKey }, { date: new Date(dateKey + 'T00:00:00.000Z') }] });
+}
+async function currentStockRows(dateKey: string) {
+  const { start, end } = stockDateBounds(dateKey);
+  const session = await mongoose.startSession({ snapshot: true });
+  try {
+    const products = await Product.find({}).select('_id name code category baseStockUnit unit stockQuantity isActive').session(session).lean();
+    const movements = await StockMovement.find({ createdAt: { $gte: start, $lt: end } })
+      .select('productId quantity reason').session(session).lean();
+    return buildDayCloseStockRows(products, movements);
+  } finally { await session.endSession(); }
+}
+async function stockBasis(dateKey: string, existing: any): Promise<DayCloseStockRow[]> {
+  if (dateKey === getIstDateKey(new Date())) return currentStockRows(dateKey);
+  // A historical physical count cannot be reconstructed from today's live stock.
+  if (existing?.status === 'reopened' && existing.stockSnapshotVersion === 1) {
+    return safeStockClose(existing).rows;
+  }
+  throw new Error('Only today can be closed. Historical corrections require a saved snapshot and Admin reopen.');
+}
+router.get('/stock-preview', requirePermission('dayclose:submit'), async (req: any, res) => {
+  try {
+    const dateKey = String(req.query.date || getIstDateKey(new Date()));
+    try { stockDateBounds(dateKey); } catch { return res.status(400).json({ error: 'Invalid business date' }); }
+    const existing = await getStockClose(dateKey);
+    if (existing && existing.status !== 'reopened') return res.json({ ...safeStockClose(existing), locked: true });
+    if (dateKey !== getIstDateKey(new Date()) && !(existing?.status === 'reopened' && existing.stockSnapshotVersion === 1)) {
+      return res.status(409).json({ error: 'Only today may be closed. Select a saved history date to view past closings.' });
+    }
+    const rows = await stockBasis(dateKey, existing);
+    return res.json({ dateKey, status: existing ? 'reopened' : 'open', locked: false, rows, revision: stockRevision(dateKey, rows) });
+  } catch (err) { sendErpError(res, err, '[dayclose stock preview]'); }
+});
+router.get('/stock-history', requirePermission('dayclose:submit'), async (req: any, res) => {
+  try {
+    const page = Math.max(1, Math.min(100000, Math.floor(Number(req.query.page) || 1)));
+    const date = String(req.query.date || '');
+    if (date) {
+      try { stockDateBounds(date); } catch { return res.status(400).json({ error: 'Invalid business date' }); }
+      const doc = await getStockClose(date);
+      if (!doc) return res.status(404).json({ error: 'No closing saved for this date' });
+      return res.json(safeStockClose(doc));
+    }
+    const docs = await DayClose.find({}).select('date dateKey status isApproved isRejected submittedByName stockSnapshotVersion stockSnapshotCapturedAt')
+      .sort({ date: -1 }).skip((page - 1) * 30).limit(31).lean();
+    return res.json({ items: docs.slice(0,30).map(safeStockClose), hasMore: docs.length > 30 });
+  } catch (err) { sendErpError(res, err, '[dayclose stock history]'); }
+});
+
 // ── GET /pending – MUST be before /:id ──────────────────────────────────────
 router.get('/pending', requireAnyAdmin, requirePermission('dayclose:approve'), async (_req, res) => {
   try {
@@ -570,9 +648,6 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
     const {
       date,
       physicalCount,
-      openingSnapshot,
-      salesSnapshot,
-      receiptSnapshot,
       openingCash,
       openingCashPaise,
       actualCashBalance,
@@ -587,19 +662,37 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       return res.status(400).json({ error: 'physicalCount is required as an object' });
     }
 
-    const dayDate = new Date(date);
-    const dateKey = /^\d{4}-\d{2}-\d{2}/.test(String(date)) ? String(date).slice(0, 10) : getIstDateKey(dayDate);
+    const dateKey = String(date);
+    try { stockDateBounds(dateKey); } catch { return res.status(400).json({ error: 'Invalid business date' }); }
+    const dayDate = new Date(dateKey + 'T00:00:00.000Z');
 
-    if (idempotencyKey) {
-      const existingByKey = await DayClose.findOne({ idempotencyKey });
-      if (existingByKey) return res.status(200).json({ ...existingByKey.toObject(), _idempotent: true });
-    }
-
-    const existing: any = await DayClose.findOne({ $or: [{ dateKey }, { date: dayDate }] });
+    const existing: any = await getStockClose(dateKey);
+    // Retry returns the same sanitized closing; another submission cannot overwrite it.
     if (existing && existing.status !== 'reopened') {
-      if (!existing.isApproved) return res.status(200).json({ ...existing.toObject(), _idempotent: true });
-      return res.status(409).json({ error: 'Day close for this date has already been approved' });
+      if (idempotencyKey && existing.idempotencyKey === idempotencyKey) {
+        return res.json({ ...safeStockClose(existing), _idempotent: true });
+      }
+      return res.status(409).json({ error: 'Day close for this date is already saved. Admin must reopen it to make corrections.' });
     }
+    if (dateKey !== getIstDateKey(new Date()) && !(existing?.status === 'reopened' && existing.stockSnapshotVersion === 1)) {
+      return res.status(409).json({ error: 'Only today can be closed; historical corrections require Admin reopen and a saved stock snapshot.' });
+    }
+    const stockVarianceReason = String(req.body.stockVarianceReason || '').trim();
+    if (!req.body.stockRevision) return res.status(400).json({ error: 'Refresh the stock preview before closing.' });
+    const rows = await stockBasis(dateKey, existing);
+    if (stockRevision(dateKey, rows) !== req.body.stockRevision) {
+      return res.status(409).json({ error: 'Stock changed since preview. Refresh and recount before closing.', code: 'DAYCLOSE_STOCK_CHANGED' });
+    }
+    let stockSnapshot: DayCloseStockRow[];
+    try { stockSnapshot = countDayCloseStock(rows, physicalCount, stockVarianceReason); }
+    catch (err: any) { return res.status(400).json({ error: err.message }); }
+    const capturedAt = new Date();
+    const stockSnapshotVersion = 1;
+    const openingSnapshot = Object.fromEntries(stockSnapshot.map(r => [r.productId, r.openingQty]));
+    const receiptSnapshot = Object.fromEntries(stockSnapshot.map(r => [r.productId, r.receivedQty]));
+    const salesSnapshot = Object.fromEntries(stockSnapshot.map(r => [r.productId, r.soldQty]));
+    const variances = Object.fromEntries(stockSnapshot.map(r => [r.productId, r.variance ?? 0]));
+    const verifiedPhysicalCount = Object.fromEntries(stockSnapshot.map(r => [r.productId, r.actualQty]));
 
     const cashSummary = await computeDailyCashSummary(dateKey);
     const openCashP =
@@ -667,21 +760,21 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       });
     }
 
-    const variances: Record<string, number> = {};
-    for (const [productId, actualQty] of Object.entries(physicalCount)) {
-      const opening = (openingSnapshot as any)?.[productId] ?? 0;
-      const received = (receiptSnapshot as any)?.[productId] ?? 0;
-      const sold = (salesSnapshot as any)?.[productId] ?? 0;
-      const expected = opening + received - sold;
-      variances[productId] = Number(actualQty) - expected;
+    // Revalidate after cash queries so changes during form submission are detected too.
+    if (stockRevision(dateKey, await stockBasis(dateKey, existing)) !== req.body.stockRevision) {
+      return res.status(409).json({ error: 'Stock changed during closing. Refresh and recount.', code: 'DAYCLOSE_STOCK_CHANGED' });
     }
-
     if (existing && existing.status === 'reopened') {
       const before = existing.toObject();
       existing.openingSnapshot = openingSnapshot ?? existing.openingSnapshot;
       existing.receiptSnapshot = receiptSnapshot ?? existing.receiptSnapshot;
       existing.salesSnapshot = salesSnapshot ?? existing.salesSnapshot;
-      existing.physicalCount = physicalCount;
+      existing.physicalCount = verifiedPhysicalCount;
+      existing.stockSnapshot = stockSnapshot;
+      existing.stockSnapshotVersion = stockSnapshotVersion;
+      existing.stockSnapshotCapturedAt = capturedAt;
+      existing.stockVarianceReason = stockVarianceReason;
+      existing.idempotencyKey = idempotencyKey || undefined;
       existing.variances = variances;
       existing.salesTotalPaise = cashSummary.salesTotalPaise;
       existing.cashTotalPaise = cashSummary.cashSalesPaise;
@@ -715,6 +808,7 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       existing.status = 'pending';
       existing.isApproved = false;
       existing.isRejected = false;
+      existing.$where = { status: 'reopened' };
       await existing.save();
       await logAudit({
         tenantId: req.user.tenantId || 'shop',
@@ -725,7 +819,7 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
         before,
         after: existing.toObject(),
       });
-      return res.status(200).json(await normalize(existing));
+      return res.status(200).json(isFinancialAuthorized(req.user?.role) ? await normalize(existing) : safeStockClose(existing));
     }
 
     const dayClose = await DayClose.create({
@@ -735,7 +829,8 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       openingSnapshot: openingSnapshot ?? {},
       receiptSnapshot: receiptSnapshot ?? {},
       salesSnapshot: salesSnapshot ?? {},
-      physicalCount,
+      physicalCount: verifiedPhysicalCount,
+      stockSnapshot, stockSnapshotVersion, stockSnapshotCapturedAt: capturedAt, stockVarianceReason,
       variances,
       salesTotalPaise: cashSummary.salesTotalPaise,
       cashTotalPaise: cashSummary.cashSalesPaise,
@@ -784,8 +879,9 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       after: dayClose.toObject(),
     });
 
-    res.status(201).json(await normalize(dayClose));
+    res.status(201).json(isFinancialAuthorized(req.user?.role) ? await normalize(dayClose) : safeStockClose(dayClose));
   } catch (err) {
+    if ((err as any)?.code === 11000 || (err as any)?.name === 'DocumentNotFoundError') return res.status(409).json({ error: 'A closing for this date or request already exists. Refresh history.' });
     sendErpError(res, err, '[dayclose POST]');
   }
 });
@@ -796,7 +892,8 @@ router.put('/:id/approve', requireAnyAdmin, requirePermission('dayclose:approve'
     const approvedDoc = await withTransaction(async (session) => {
       const doc: any = await DayClose.findById(req.params.id).session(session);
       if (!doc) return null;
-      if (doc.isApproved) throw Object.assign(new Error('Already approved'), { statusCode: 400 });
+      if (doc.isApproved || doc.status === 'reopened' || doc.isRejected) throw Object.assign(new Error('Only a submitted pending closing can be approved.'), { statusCode: 400 });
+      if (req.body.applyStockAdjustment === true) throw Object.assign(new Error('Use audited inventory corrections separately. Historical closing differences must not modify live inventory.'), { statusCode: 409 });
 
       const before = doc.toObject();
       doc.status = 'approved';
@@ -833,62 +930,6 @@ router.put('/:id/approve', requireAnyAdmin, requirePermission('dayclose:approve'
         denominations: doc.denominations || [],
         frozenAt: doc.approvedAt,
       };
-
-      if (req.body.applyStockAdjustment === true && !doc.adjustmentApplied) {
-        const variancesMap = toPlainNumberRecord(doc.variances);
-        for (const [productId, varianceVal] of Object.entries(variancesMap)) {
-          const delta = Number(varianceVal);
-          if (!Number.isFinite(delta) || delta === 0) continue;
-          const prod: any = await Product.findById(productId).session(session);
-          if (!prod) continue;
-
-          const prevQty = Number(prod.stockQuantity || 0);
-          const nextQty = prevQty + delta;
-          if (nextQty < 0) {
-            throw Object.assign(
-              new Error(`Cannot apply negative variance adjustment bringing "${prod.name}" stock below 0`),
-              { statusCode: 409 }
-            );
-          }
-
-          prod.stockQuantity = nextQty;
-          await prod.save({ session });
-
-          // Keep earliest active batch synchronized if batch-tracked & positive or bounded negative variance
-          const activeBatch: any = await Batch.findOne({ productId: prod._id, status: 'active' })
-            .sort({ expiryDate: 1, createdAt: 1 })
-            .session(session);
-          if (activeBatch && (delta > 0 || (activeBatch.availableQuantity ?? 0) >= Math.abs(delta))) {
-            activeBatch.availableQuantity = (activeBatch.availableQuantity ?? 0) + delta;
-            activeBatch.quantity = (activeBatch.quantity || 0) + delta;
-            if (activeBatch.availableQuantity <= 0) activeBatch.status = 'depleted';
-            await activeBatch.save({ session });
-          }
-
-          await StockMovement.create(
-            [
-              {
-                tenantId: req.user.tenantId || 'shop',
-                productId: prod._id,
-                batchId: activeBatch?._id,
-                quantity: delta,
-                type: delta >= 0 ? 'IN' : 'OUT',
-                reason: 'dayclose_adjustment',
-                referenceType: 'DayClose',
-                referenceId: doc._id,
-                unit: prod.baseStockUnit,
-                balanceBefore: prevQty,
-                balanceAfter: nextQty,
-                notes: `DayClose variance adjustment (${doc.dateKey || doc._id})`,
-                createdBy: req.user.id,
-              },
-            ],
-            { session }
-          );
-        }
-        doc.adjustmentApplied = true;
-        doc.adjustedAt = new Date();
-      }
 
       await doc.save({ session });
 
