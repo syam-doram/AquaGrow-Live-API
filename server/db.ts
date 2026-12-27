@@ -964,6 +964,7 @@ const DayCloseSchema = new mongoose.Schema({
       _id: false,
       productId: { type: String, required: true },
       productName: String, code: String, category: String, unit: String,
+      packageLabel: String, baseUnitsPerPackage: Number,
       openingQty: Number, receivedQty: Number, soldQty: Number,
       returnedQty: Number, supplierReturnQty: Number, damagedQty: Number,
       adjustmentQty: Number, expectedQty: Number, actualQty: Number, variance: Number,

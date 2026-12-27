@@ -570,7 +570,7 @@ async function currentStockRows(dateKey: string) {
   const { start, end } = stockDateBounds(dateKey);
   const session = await mongoose.startSession({ snapshot: true });
   try {
-    const products = await Product.find({}).select('_id name code category baseStockUnit unit stockQuantity isActive').session(session).lean();
+    const products = await Product.find({}).select('_id name code category baseStockUnit unit stockQuantity isActive packageType packSize unitConversions').session(session).lean();
     const movements = await StockMovement.find({ createdAt: { $gte: start, $lt: end } })
       .select('productId quantity reason').session(session).lean();
     return buildDayCloseStockRows(products, movements);

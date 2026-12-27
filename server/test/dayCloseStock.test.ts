@@ -40,3 +40,37 @@ test('inactive products with stock or movements are counted, missing product mov
   assert.equal(rows.length,1);
   assert.throws(()=>buildDayCloseStockRows([],movements));
 });
+
+test('daily closing captures approved product package conversion without changing stock quantities', () => {
+  const products = [
+    {...product, packageType:'Bag', packSize:25, unit:'kg', stockQuantity:100},
+    {_id:'bottle',name:'Treatment',packageType:'Bottle',packSize:500,unit:'ml',baseStockUnit:'L',stockQuantity:2},
+    {_id:'packet',name:'Mineral',packageType:'Packet',packSize:250,unit:'g',baseStockUnit:'g',stockQuantity:1000},
+    {_id:'box',name:'Test kits',packageType:'Box',packSize:10,unit:'pcs',baseStockUnit:'pcs',stockQuantity:30},
+    {_id:'sealed',name:'Bottles counted directly',packageType:'Bottle',packSize:500,unit:'ml',baseStockUnit:'Bottle',stockQuantity:4},
+  ];
+  const rows = buildDayCloseStockRows(products, []);
+  const get = (id: string) => rows.find(r=>r.productId===id)!;
+  assert.equal(get('p1').packageLabel,'Bag (25 kg)');
+  assert.equal(get('p1').baseUnitsPerPackage,25);
+  assert.equal(get('p1').expectedQty,100);
+  assert.equal(get('bottle').baseUnitsPerPackage,0.5);
+  assert.equal(get('packet').baseUnitsPerPackage,250);
+  assert.equal(get('box').baseUnitsPerPackage,10);
+  assert.equal(get('sealed').baseUnitsPerPackage,1);
+  const saved = countDayCloseStock(rows,{p1:100,bottle:2,packet:1000,box:30,sealed:4},'');
+  assert.equal(saved.find(r=>r.productId==='p1')?.packageLabel,'Bag (25 kg)');
+  assert.ok(saved.every(r=>r.variance===0));
+  const changed = buildDayCloseStockRows([{...products[0],packSize:20}, ...products.slice(1)],[]);
+  assert.notEqual(stockRevision('2026-12-27',rows),stockRevision('2026-12-27',changed));
+  assert.equal(saved.find(r=>r.productId==='p1')?.baseUnitsPerPackage,25);
+});
+
+test('missing and incompatible package definitions never masquerade as package counts', () => {
+  const rows = buildDayCloseStockRows([
+    product,
+    {_id:'bad',name:'Incompatible',packageType:'Bag',packSize:25,unit:'L',baseStockUnit:'kg',stockQuantity:100},
+    {_id:'zero',name:'Missing pack size',packageType:'Bag',packSize:0,unit:'kg',baseStockUnit:'kg',stockQuantity:100},
+  ],[]);
+  assert.ok(rows.every(r=>r.baseUnitsPerPackage === undefined && r.packageLabel === undefined));
+});
