@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { canStaffUpdatePo, type PoCostAmounts } from '../utils/poCostReport.js';
+import { mergeMissingReceivingVehicle, parseReceivingVehicle } from '../utils/poReceivingVehicle.js';
 import mongoose from 'mongoose';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
@@ -2117,11 +2118,18 @@ export async function upsertPurchaseShipmentLogistics(params: {
   notes?: string;
   actedBy: string;
   staffReceiving?: boolean;
+  staffAddMissingVehicle?: boolean;
   staffCostAmounts?: PoCostAmounts;
   staffCostNotes?: string;
   expectedCostRevision?: string;
 }) {
   const { tenantId = 'shop', purchaseOrderId, shipmentId, actedBy } = params;
+  if (params.staffAddMissingVehicle && (!params.staffReceiving || shipmentId || params.logisticsStatus ||
+      params.staffCostAmounts || params.staffCostNotes !== undefined || params.expectedCostRevision !== undefined ||
+      params.notes !== undefined || params.supplierLoadingLocation !== undefined || params.shopUnloadingLocation !== undefined ||
+      params.loadingAt || params.dispatchedAt || params.arrivedAt || params.unloadedAt)) {
+    throw new ErpError(400, 'INVALID_VEHICLE_DETAILS', 'Vehicle-only receiving access cannot change delivery status or expenses.');
+  }
   const targetStage = params.logisticsStatus;
   if (targetStage === 'grn_completed') {
     throw new ErpError(
@@ -2150,6 +2158,18 @@ export async function upsertPurchaseShipmentLogistics(params: {
     if (params.staffReceiving && ((shipment && String(shipment.tenantId || 'shop') !== tenantId) || (shipmentId && (!shipment || shipment.logisticsStatus === 'grn_completed')))) {
       throw new ErpError(409, 'SHIPMENT_NOT_OPEN', 'Shipment is not open for receiving on this PO. Refresh the page.');
     }
+    // An open shipment is authoritative. Only use legacy PO vehicle fields
+    // when there has never been a shipment; completed deliveries must not
+    // prevent a receiver from recording a new vehicle on a partially received PO.
+    const legacyVehicle = params.staffAddMissingVehicle && !shipment &&
+      !(await PurchaseShipment.exists({ purchaseOrderId: po._id }).session(session));
+    const vehicle = params.staffAddMissingVehicle
+      ? mergeMissingReceivingVehicle(shipment || (legacyVehicle ? po.vehicleDetails : undefined),
+          parseReceivingVehicle(Object.fromEntries(Object.entries({
+            ownership: params.ownership, vehicleType: params.vehicleType,
+            vehicleNumber: params.vehicleNumber, driverName: params.driverName, driverPhone: params.driverPhone,
+          }).filter(([, value]) => value !== undefined))))
+      : params;
     const report = shipment?.staffCostReport;
     if (params.staffCostAmounts) {
       if (report?.status === 'RECORDED') throw new ErpError(409, 'COST_REPORT_RECORDED', 'These costs have already been recorded. Contact Admin.');
@@ -2159,7 +2179,8 @@ export async function upsertPurchaseShipmentLogistics(params: {
     }
 
     const now = new Date();
-    const nextStage: LogisticsStage = targetStage || shipment?.logisticsStatus || 'awaiting_loading';
+    const legacyStage = legacyVehicle && po.logisticsStatus !== 'grn_completed' && Object.hasOwn(LOGISTICS_TRANSITIONS, po.logisticsStatus) ? po.logisticsStatus : undefined;
+    const nextStage: LogisticsStage = targetStage || shipment?.logisticsStatus || legacyStage || 'awaiting_loading';
 
     if (shipment && targetStage && targetStage !== shipment.logisticsStatus) {
       const allowed = LOGISTICS_TRANSITIONS[shipment.logisticsStatus as LogisticsStage] || [];
@@ -2183,17 +2204,17 @@ export async function upsertPurchaseShipmentLogistics(params: {
             purchaseOrderId: po._id,
             supplierId: po.supplierId,
             logisticsStatus: nextStage,
-            ownership: params.ownership || 'hired',
-            vehicleType: params.vehicleType || 'lorry',
-            vehicleNumber: params.vehicleNumber?.trim(),
-            driverName: params.driverName?.trim(),
-            driverPhone: params.driverPhone?.trim(),
-            supplierLoadingLocation: params.supplierLoadingLocation?.trim(),
-            shopUnloadingLocation: params.shopUnloadingLocation?.trim() || 'Kakatiya Aqua Needs Main Godown',
-            loadingAt: params.loadingAt ? new Date(params.loadingAt) : nextStage === 'loaded_at_supplier' ? now : undefined,
-            dispatchedAt: params.dispatchedAt ? new Date(params.dispatchedAt) : nextStage === 'dispatched' ? now : undefined,
-            arrivedAt: params.arrivedAt ? new Date(params.arrivedAt) : nextStage === 'arrived_at_shop' ? now : undefined,
-            unloadedAt: params.unloadedAt ? new Date(params.unloadedAt) : nextStage === 'unloaded' ? now : undefined,
+            ownership: vehicle.ownership || 'hired',
+            vehicleType: vehicle.vehicleType || 'lorry',
+            vehicleNumber: vehicle.vehicleNumber?.trim(),
+            driverName: vehicle.driverName?.trim(),
+            driverPhone: vehicle.driverPhone?.trim(),
+            supplierLoadingLocation: params.supplierLoadingLocation?.trim() || (legacyVehicle ? po.supplierLoadingLocation : undefined),
+            shopUnloadingLocation: params.shopUnloadingLocation?.trim() || (legacyVehicle ? po.shopUnloadingLocation : undefined) || 'Kakatiya Aqua Needs Main Godown',
+            loadingAt: params.loadingAt ? new Date(params.loadingAt) : legacyVehicle ? po.loadedAt : nextStage === 'loaded_at_supplier' ? now : undefined,
+            dispatchedAt: params.dispatchedAt ? new Date(params.dispatchedAt) : legacyVehicle ? po.dispatchedAt : nextStage === 'dispatched' ? now : undefined,
+            arrivedAt: params.arrivedAt ? new Date(params.arrivedAt) : legacyVehicle ? po.arrivedAt : nextStage === 'arrived_at_shop' ? now : undefined,
+            unloadedAt: params.unloadedAt ? new Date(params.unloadedAt) : legacyVehicle ? po.unloadedAt : nextStage === 'unloaded' ? now : undefined,
             statusHistory: [{ status: nextStage, eventAt: now, updatedBy: actedBy, notes: params.notes?.trim() }],
             notes: params.notes?.trim(),
             createdBy: actedBy,
@@ -2203,11 +2224,11 @@ export async function upsertPurchaseShipmentLogistics(params: {
       );
       shipment = createdArr[0];
     } else {
-      if (params.ownership) shipment.ownership = params.ownership;
-      if (params.vehicleType) shipment.vehicleType = params.vehicleType;
-      if (params.vehicleNumber !== undefined) shipment.vehicleNumber = params.vehicleNumber.trim();
-      if (params.driverName !== undefined) shipment.driverName = params.driverName.trim();
-      if (params.driverPhone !== undefined) shipment.driverPhone = params.driverPhone.trim();
+      if (vehicle.ownership) shipment.ownership = vehicle.ownership;
+      if (vehicle.vehicleType) shipment.vehicleType = vehicle.vehicleType;
+      if (vehicle.vehicleNumber !== undefined) shipment.vehicleNumber = vehicle.vehicleNumber.trim();
+      if (vehicle.driverName !== undefined) shipment.driverName = vehicle.driverName.trim();
+      if (vehicle.driverPhone !== undefined) shipment.driverPhone = vehicle.driverPhone.trim();
       if (params.supplierLoadingLocation !== undefined) shipment.supplierLoadingLocation = params.supplierLoadingLocation.trim();
       if (params.shopUnloadingLocation !== undefined) shipment.shopUnloadingLocation = params.shopUnloadingLocation.trim();
       if (params.loadingAt) shipment.loadingAt = new Date(params.loadingAt);

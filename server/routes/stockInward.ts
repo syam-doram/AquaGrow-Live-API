@@ -14,6 +14,7 @@ import { PurchaseShipment } from '../models/purchaseShipment.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { upsertPurchaseShipmentLogistics } from '../services/procurementService.js';
 import { parsePoCostAmounts } from '../utils/poCostReport.js';
+import { parseReceivingVehicle } from '../utils/poReceivingVehicle.js';
 import { SupplierPurchaseInvoice } from '../models/supplierPurchaseInvoice.js';
 import {
   authenticate,
@@ -110,6 +111,22 @@ router.get('/pos/:id/logistics', requirePermission('purchases:view'), async (req
       })),
     });
   } catch (err) { sendErpError(res, err, '[stock-inward logistics GET]'); }
+});
+
+// Receiving-only permission: fill a missing vehicle without granting logistics,
+// stage control, cost reporting, payments, or the right to replace an existing vehicle.
+router.put('/pos/:id/vehicle', requirePermission('purchases:view', 'purchases:receive'), async (req: any, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid PO ID.' });
+    }
+    const vehicle = parseReceivingVehicle(req.body);
+    const { shipment } = await upsertPurchaseShipmentLogistics({
+      tenantId: req.user?.tenantId || 'shop', purchaseOrderId: req.params.id,
+      ...vehicle, actedBy: req.user.id, staffReceiving: true, staffAddMissingVehicle: true,
+    });
+    res.json({ shipment: serializePurchaseShipment(shipment) });
+  } catch (err) { sendErpError(res, err, '[stock-inward vehicle PUT]'); }
 });
 
 router.put('/pos/:id/logistics', requirePermission('purchases:view', 'purchases:logistics:manage'), async (req: any, res) => {
