@@ -72,6 +72,20 @@ function getIsoWeekKey(date: Date): string {
 const router = express.Router();
 router.use(authenticate, requireAnyAdmin);
 
+// Confidential cross-period shop performance, distinct from cash flow and PO commitments.
+router.get('/business-summary', requireFinancialAccess,
+  requirePermission('finance:reports:view', 'finance:profit:view', 'purchases:rates:view'),
+  async (_req, res) => {
+    try {
+      const { buildBusinessSummary } = await import('../services/businessSummaryService.js');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.json(await buildBusinessSummary());
+    } catch (err) {
+      sendErpError(res, err, '[reports/business-summary]');
+    }
+  });
+
+
 router.get('/sales', requirePermission('finance:reports:view'), async (req, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
