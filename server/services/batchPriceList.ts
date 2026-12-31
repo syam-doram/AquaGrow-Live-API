@@ -7,7 +7,8 @@ export function batchPriceListRow(p: any, b: any) {
   const factor = computeBaseUnitsPerPackage(p);
   const available = Number(b?.availableQuantity ?? b?.quantity ?? 0);
   return {
-    productId: String(p._id), productName: p.name, code: p.code, company: p.company, category: p.category,
+    productId: String(p._id), productName: p.name, code: p.code, company: p.company, brand: String(p.brand || "").trim() || String(p.company || "").trim(), category: p.category,
+    productActive: p.isActive !== false,
     packageType: p.packageType, packSize: p.packSize, baseStockUnit: p.baseStockUnit, baseUnitsPerPackage: factor,
     batchId: b ? String(b._id) : null, batchNumber: b?.batchNumber ?? null, manufacturerBatchNumber: b?.manufacturerBatchNumber ?? null,
     receivedDate: b?.receivedDate ?? null, manufactureDate: b?.manufactureDate ?? null, expiryDate: b?.expiryDate ?? null,

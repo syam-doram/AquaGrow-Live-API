@@ -68,6 +68,7 @@ router.get('/batch-price-list', requirePermission('products:view'), async (req: 
   try {
     const category = String(req.query.category || 'All');
     const search = String(req.query.search || '').trim().toLowerCase();
+    const brand = String(req.query.brand || '').trim().toLowerCase();
     const products = await Product.find((category === 'All' ? {} : { category }) as any).sort({ category: 1, name: 1 }).lean();
     const batches = await Batch.find({ productId: { $in: products.map((p:any)=>p._id) } }).sort({ expiryDate: 1, createdAt: 1 }).lean();
     const groups = new Map<string, any[]>();
@@ -75,8 +76,10 @@ router.get('/batch-price-list', requirePermission('products:view'), async (req: 
     const rows = products.flatMap((p:any) => {
       const list = groups.get(String(p._id)) || [null];
       return list.map(b=>batchPriceListRow(p,b));
-    }).filter(r => (!search || [r.productName,r.code,r.company,r.batchNumber,r.manufacturerBatchNumber].some(v=>String(v || '').toLowerCase().includes(search))) &&
+    }).filter(r => (!search || [r.productName,r.code,r.company,r.brand,r.batchNumber,r.manufacturerBatchNumber].some(v=>String(v || '').toLowerCase().includes(search))) &&
+      (!brand || String(r.brand || r.company || '').trim().toLowerCase() === brand) &&
       (req.query.inStock !== 'true' || (r.availableQuantity > 0 && r.stockStatus === 'active')));
+    res.setHeader('Cache-Control', 'private, no-store');
     if (req.query.format === 'pdf') {
       const doc = renderBatchPriceList(rows, category);
       res.setHeader('Content-Type','application/pdf');
