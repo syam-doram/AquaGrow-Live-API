@@ -25,6 +25,7 @@ import { getIstDateKey } from '../services/sequenceService.js';
 import { adjustFinancialAccountBalance } from '../services/cashBankService.js';
 import { buildDayCloseStockRows, countDayCloseStock, stockDateBounds, stockRevision, type DayCloseStockRow } from '../services/dayCloseStock.js';
 import { sendErpError } from '../services/erpErrors.js';
+import { getDayCloseSchedule } from '../services/dayCloseSchedule.js';
 
 function isModelQueryable(model: any, method: string = 'find'): boolean {
   return mongoose.connection.readyState === 1 || Boolean(model?.[method]?.mock);
@@ -594,7 +595,8 @@ router.get('/stock-preview', requirePermission('dayclose:submit'), async (req: a
       return res.status(409).json({ error: 'Only today may be closed. Select a saved history date to view past closings.' });
     }
     const rows = await stockBasis(dateKey, existing);
-    return res.json({ dateKey, status: existing ? 'reopened' : 'open', locked: false, rows, revision: stockRevision(dateKey, rows) });
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.json({ dateKey, status: existing ? 'reopened' : 'open', locked: false, rows, revision: stockRevision(dateKey, rows), closeSchedule: getDayCloseSchedule(dateKey, existing) });
   } catch (err) { sendErpError(res, err, '[dayclose stock preview]'); }
 });
 router.get('/stock-history', requirePermission('dayclose:submit'), async (req: any, res) => {
@@ -676,6 +678,11 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
     }
     if (dateKey !== getIstDateKey(new Date()) && !(existing?.status === 'reopened' && existing.stockSnapshotVersion === 1)) {
       return res.status(409).json({ error: 'Only today can be closed; historical corrections require Admin reopen and a saved stock snapshot.' });
+    }
+    // Enforce the same opening window on the server, regardless of the device's clock
+    // or a direct API request. Idempotent retries of saved closes above remain valid.
+    if (!getDayCloseSchedule(dateKey, existing).canSubmit) {
+      return res.status(409).json({ error: 'Day Close is available from 6:30 PM IST. Refresh if the business date has changed.', code: 'DAYCLOSE_NOT_OPEN' });
     }
     const stockVarianceReason = String(req.body.stockVarianceReason || '').trim();
     if (!req.body.stockRevision) return res.status(400).json({ error: 'Refresh the stock preview before closing.' });
@@ -763,6 +770,9 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
     // Revalidate after cash queries so changes during form submission are detected too.
     if (stockRevision(dateKey, await stockBasis(dateKey, existing)) !== req.body.stockRevision) {
       return res.status(409).json({ error: 'Stock changed during closing. Refresh and recount.', code: 'DAYCLOSE_STOCK_CHANGED' });
+    }
+    if (!getDayCloseSchedule(dateKey, existing).canSubmit) {
+      return res.status(409).json({ error: 'Closing window has changed. Refresh the business date.', code: 'DAYCLOSE_NOT_OPEN' });
     }
     if (existing && existing.status === 'reopened') {
       const before = existing.toObject();

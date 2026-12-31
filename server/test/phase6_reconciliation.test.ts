@@ -514,7 +514,7 @@ test('Phase 6.2: Reconciliation Queue RBAC, Cutoff Double-Count Block, Idempoten
 });
 
 test('Phase 6.3: Reclassified Logistics Exclusion, MRP Fallback Sync & DayClose Denominations Validation', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T12:00:00Z') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T13:00:00Z') });
   const store = createPhase6Harness(t);
   const tokens = makeTokens();
 

@@ -1082,6 +1082,7 @@ test('Phase 2C endpoints enforce Admin/Financial RBAC, staff redaction, and safe
 // ── 5. Daily Shop Closing Cash Reconciliation, Variance, Approval & Reopen ──
 
 test('DayClose computes expected cash from sales/recoveries/refunds/expenses and preserves reopen audit trail', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T13:00:00Z') });
   const store = createPhase2cHarness(t);
   const prodId = new mongoose.Types.ObjectId();
   const fId = new mongoose.Types.ObjectId();

@@ -1289,7 +1289,7 @@ test('Phase 5.3: Supplier Payments, Advance Allocation (No 2nd Outflow), Unclear
 });
 
 test('Phase 5.4: Upgraded DayClose Lifecycle, Historical Snapshot Preservation, RBAC & All 10 Reports Parity', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T12:00:00Z') });
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-18T12:59:59.999Z') });
   const store = createPhase5Harness(t);
   const tokens = makeTokens();
 
@@ -1390,6 +1390,17 @@ test('Phase 5.4: Upgraded DayClose Lifecycle, Historical Snapshot Preservation, 
   assert.equal(stockPreviewRes.status, 200);
   const stockPreview = await stockPreviewRes.json();
   const physicalCount = Object.fromEntries(stockPreview.rows.map((row: any) => [row.productId, row.expectedQty]));
+  // Direct API submission cannot bypass the 6:30 PM IST boundary.
+  assert.equal(stockPreview.closeSchedule.canSubmit, false);
+  assert.equal(stockPreview.closeSchedule.opensAtMs, Date.parse('2026-12-18T13:00:00Z'));
+  const early = await fetch(baseUrl + '/api/shop/dayclose', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tokens.billingStaff },
+    body: JSON.stringify({ date: todayKey, physicalCount, stockRevision: stockPreview.revision, actualCashBalancePaise: 410000 }),
+  });
+  assert.equal(early.status, 409);
+  assert.equal((await early.json()).code, 'DAYCLOSE_NOT_OPEN');
+  t.mock.timers.setTime(Date.parse('2026-12-18T13:00:00Z'));
   // 2. Submitting DayClose with variance and NO reason -> 400 CASH_VARIANCE_REASON_REQUIRED
   const badDc = await fetch(`${baseUrl}/api/shop/dayclose`, {
     method: 'POST',
