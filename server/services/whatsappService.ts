@@ -23,6 +23,8 @@ import {
 import { fromPaise } from '../utils/money.js';
 import { generateInvoicePdfBuffer, generateSandboxTestPdfBuffer } from './invoicePdfService.js';
 
+import { dualInvoiceConfig, isCreditInvoice, teluguInvoiceKind, matchesTeluguInvoiceTemplate, buildTeluguInvoiceParams } from './invoiceWhatsAppTemplates.js';
+
 const DEFAULT_GRAPH_VERSION = 'v22.0';
 export const SANDBOX_TEST_PHONE_NUMBER_ID = '1492104770655248';
 export const SANDBOX_TEST_WABA_ID = '4793462374314104';
@@ -319,6 +321,11 @@ export interface ShopWhatsAppSettingsDTO {
   utilityTemplateName: string;
   utilityTemplateLanguage: string;
   utilityTemplateApproved: boolean;
+  dualInvoiceTemplates?: boolean;
+  creditInvoiceTemplateName?: string;
+  creditInvoiceTemplateLanguage?: string;
+  cashInvoiceTemplateApproved?: boolean;
+  creditInvoiceTemplateApproved?: boolean;
   metaTemplateStatus?: string;
   metaTokenStatus?: string;
   metaLastCheckedAt?: string | Date | null;
@@ -472,6 +479,7 @@ export class WhatsAppService {
     const globalDoc: any = canQuery
       ? await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).lean().catch(() => null)
       : null;
+    const dual = dualInvoiceConfig();
     const metaTokenStatus = !base.configured
       ? 'unconfigured'
       : (globalDoc?.metaTokenStatus || 'not_checked');
@@ -488,7 +496,10 @@ export class WhatsAppService {
       status: resolvedStatus,
       metaTokenStatus,
       metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
-      metaTemplateVerifiedApproved: isVerifiedInvoiceTemplate(
+      metaTemplateVerifiedApproved: dual.enabled
+        ? Boolean(dual.valid && globalDoc?.metaDiagnosticsSnapshot?.dualInvoiceVerification?.cashApproved && globalDoc?.metaDiagnosticsSnapshot?.dualInvoiceVerification?.creditApproved &&
+          globalDoc?.metaDiagnosticsSnapshot?.dualInvoiceVerification?.wabaId === cfg.wabaId && globalDoc?.metaDiagnosticsSnapshot?.dualInvoiceVerification?.phoneNumberId === cfg.phoneNumberId)
+        : isVerifiedInvoiceTemplate(
         globalDoc,
         String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
         String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en')
@@ -522,17 +533,27 @@ export class WhatsAppService {
     ]);
 
     const daysArr: number[] = Array.isArray(expiryDoc?.daysBeforeExpiry) ? expiryDoc.daysBeforeExpiry : [30, 15, 7];
-    const autoOn = Boolean(globalDoc?.autoSendInvoiceOnBilling ?? false);
+    const dual = dualInvoiceConfig();
+    const autoOn = Boolean(globalDoc?.autoSendInvoiceOnBilling ?? (process.env.WHATSAPP_AUTO_SEND_INVOICE_ON_BILLING === 'true'));
+    const verification = globalDoc?.metaDiagnosticsSnapshot?.dualInvoiceVerification;
+    const currentVerification = verification?.wabaId === cfg.wabaId && verification?.phoneNumberId === cfg.phoneNumberId && verification?.cashName === dual.cashName && verification?.creditName === dual.creditName && verification?.cashLang === dual.cashLang && verification?.creditLang === dual.creditLang;
+    const cashApproved = Boolean(dual.valid && currentVerification && verification?.cashApproved);
+    const creditApproved = Boolean(dual.valid && currentVerification && verification?.creditApproved);
     const payConfirm = Boolean(globalDoc?.sendPaymentConfirmation ?? false);
 
     return {
       autoSendInvoiceOnBilling: autoOn,
       sendPaymentConfirmation: payConfirm,
-      requireCustomerConsent: globalDoc?.requireCustomerConsent !== undefined ? Boolean(globalDoc.requireCustomerConsent) : true,
-      utilityTemplateName: String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
-      utilityTemplateLanguage: String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en'),
+      requireCustomerConsent: dual.enabled ? true : globalDoc?.requireCustomerConsent !== undefined ? Boolean(globalDoc.requireCustomerConsent) : true,
+      utilityTemplateName: dual.enabled ? dual.cashName : String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
+      utilityTemplateLanguage: dual.enabled ? dual.cashLang : String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en'),
+      dualInvoiceTemplates: dual.enabled,
+      creditInvoiceTemplateName: dual.enabled ? dual.creditName : undefined,
+      creditInvoiceTemplateLanguage: dual.enabled ? dual.creditLang : undefined,
+      cashInvoiceTemplateApproved: dual.enabled ? cashApproved : undefined,
+      creditInvoiceTemplateApproved: dual.enabled ? creditApproved : undefined,
       // Requires verified Meta Graph API APPROVED + compatible template status (never manually spoofed)
-      utilityTemplateApproved: isVerifiedInvoiceTemplate(
+      utilityTemplateApproved: dual.enabled ? cashApproved && creditApproved : isVerifiedInvoiceTemplate(
         globalDoc,
         String(globalDoc?.utilityTemplateName || cfg.envTemplateName || KAKATIYA_INVOICE_TEMPLATE),
         String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en')
@@ -540,7 +561,7 @@ export class WhatsAppService {
       metaTemplateStatus: String(globalDoc?.metaTemplateStatus || 'NOT_CHECKED'),
       metaTokenStatus: cfg.configured ? String(globalDoc?.metaTokenStatus || 'not_checked') : 'unconfigured',
       metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
-      useDocumentCswFallback: Boolean(globalDoc?.useDocumentCswFallback ?? false),
+      useDocumentCswFallback: dual.enabled ? false : Boolean(globalDoc?.useDocumentCswFallback ?? false),
       expiryAlerts: {
         enabled: expiryDoc ? Boolean(expiryDoc.enabled) : false,
         days: {
@@ -565,6 +586,7 @@ export class WhatsAppService {
 
   static async updateGlobalAutomationSettings(body: any, updatedBy: string): Promise<ShopWhatsAppSettingsDTO> {
     const globalUpdates: Record<string, any> = { updatedBy };
+    const dual = dualInvoiceConfig();
     if (body?.autoSendInvoiceOnBilling !== undefined) {
       globalUpdates.autoSendInvoiceOnBilling = Boolean(body.autoSendInvoiceOnBilling);
     } else if (body?.invoiceAlerts?.sendOnBillCreation !== undefined) {
@@ -579,11 +601,11 @@ export class WhatsAppService {
       globalUpdates.requireCustomerConsent = Boolean(body.requireCustomerConsent);
     }
     let templateNameOrLangChanged = false;
-    if (body?.utilityTemplateName !== undefined) {
+    if (!dual.enabled && body?.utilityTemplateName !== undefined) {
       globalUpdates.utilityTemplateName = String(body.utilityTemplateName).trim();
       templateNameOrLangChanged = true;
     }
-    if (body?.utilityTemplateLanguage !== undefined) {
+    if (!dual.enabled && body?.utilityTemplateLanguage !== undefined) {
       globalUpdates.utilityTemplateLanguage = String(body.utilityTemplateLanguage).trim() || 'en';
       templateNameOrLangChanged = true;
     }
@@ -711,6 +733,8 @@ export class WhatsAppService {
       paidAmount: string;
       balanceDue: string;
       paymentMode: string;
+      accountOutstanding?: number;
+      creditInvoice?: boolean;
     };
     settings: ShopWhatsAppSettingsDTO;
   }): Promise<DispatchAttemptOutcome> {
@@ -738,6 +762,27 @@ export class WhatsAppService {
       };
     }
 
+    const dual = dualInvoiceConfig();
+    let teluguValues: string[] | undefined;
+    if (dual.enabled) {
+      const kind = params.templateParams.creditInvoice ? 'credit' : 'cash';
+      const name = kind === 'credit' ? dual.creditName : dual.cashName;
+      const language = kind === 'credit' ? dual.creditLang : dual.cashLang;
+      const fail = (failureReason: string): DispatchAttemptOutcome => ({
+        ok: false, status: 'failed', ambiguousFailure: false, canRetrySafely: true,
+        dispatchMode: 'manual_fallback', templateName: name, templateLanguage: language, failureReason,
+      });
+      if (!dual.valid || !cfg.wabaId) return fail('Telugu invoice template configuration is incomplete. Check Render ENV and WABA ID.');
+      if (cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID || cfg.wabaId === SANDBOX_TEST_WABA_ID) return fail('Production invoices cannot be sent using the test WhatsApp account.');
+      try { teluguValues = buildTeluguInvoiceParams(kind, params.templateParams); }
+      catch { return fail('Farmer account outstanding unavailable; credit invoice not sent.'); }
+      // Verify the exact approved body and DOCUMENT header using the CURRENT credentials before upload.
+      const checked = await this.fetchMetaGraphGet(`${encodeURIComponent(cfg.wabaId)}/message_templates?name=${encodeURIComponent(name)}&fields=name,status,category,language,components&limit=50`, cfg.token, cfg.graphVersion);
+      if (!checked.ok || !Array.isArray(checked.data?.data) || !checked.data.data.some((tpl: any) => matchesTeluguInvoiceTemplate(tpl, name, language))) {
+        return fail(checked.ok ? 'Selected Telugu invoice template is not approved or its body/document format changed.' : checked.message);
+      }
+      params.settings = { ...params.settings, utilityTemplateName: name, utilityTemplateLanguage: language, utilityTemplateApproved: true, useDocumentCswFallback: false };
+    }
     const useTemplate = Boolean(params.settings.utilityTemplateApproved && params.settings.utilityTemplateName);
     const useCswDoc = Boolean(!useTemplate && params.settings.useDocumentCswFallback);
 
@@ -798,7 +843,7 @@ export class WhatsAppService {
               },
               {
                 type: 'body',
-                parameters: (isKakatiyaInvoiceTemplate(params.settings.utilityTemplateName)
+                parameters: (teluguValues || (isKakatiyaInvoiceTemplate(params.settings.utilityTemplateName)
                   ? [
                       params.templateParams.customerName,
                       params.templateParams.invoiceNumber,
@@ -817,7 +862,7 @@ export class WhatsAppService {
                       params.templateParams.netPayable,
                       params.templateParams.paymentStatus,
                     ]
-                ).map(text => ({ type: 'text', text })),
+                )).map(text => ({ type: 'text', text })),
               },
             ],
           },
@@ -939,7 +984,8 @@ export class WhatsAppService {
         customerName = invoice.farmerSnapshot?.name || farmer.name;
         phoneNumber = phoneNumber || farmer.whatsappNumber || farmer.phoneNumber || '';
         consent = consent || Boolean(farmer.whatsappOptIn);
-        creditBalance = fromPaise(farmer.totalCreditPaise ?? Math.round((farmer.totalCredit || 0) * 100));
+        const accountPaise = farmer.totalCreditPaise ?? (farmer.totalCredit != null ? Math.round(Number(farmer.totalCredit) * 100) : undefined);
+        if (accountPaise != null && Number.isFinite(Number(accountPaise))) creditBalance = fromPaise(Number(accountPaise));
       }
     }
 
@@ -979,9 +1025,9 @@ export class WhatsAppService {
       taxableTotal: invoice.subtotalPaise != null ? fromPaise(invoice.subtotalPaise) : undefined,
       gstTotal: invoice.gstTotalPaise != null ? fromPaise(invoice.gstTotalPaise) : undefined,
       totalAmount: totalRupees,
-      paidAmount: paidRupees,
-      creditAmount: creditRupees,
-      creditBalance,
+      paidAmount: dualInvoiceConfig().enabled ? undefined : paidRupees,
+      creditAmount: dualInvoiceConfig().enabled ? undefined : creditRupees,
+      creditBalance: dualInvoiceConfig().enabled && !isCreditInvoice(invoice) ? undefined : creditBalance,
       items,
       usageInstructions,
       pdfUrl: opts.pdfUrl,
@@ -1000,6 +1046,7 @@ export class WhatsAppService {
       totalRupees,
       paidRupees,
       creditRupees,
+      creditBalance,
       usageInstructions,
       manualShareText,
       waMeUrl,
@@ -1021,6 +1068,7 @@ export class WhatsAppService {
       pdfIncluded: Boolean(doc.pdfIncluded),
       mediaId: doc.mediaId || undefined,
       templateName: doc.templateName || undefined,
+      templateLanguage: doc.templateLanguage || undefined,
       providerMessageId: doc.providerMessageId || undefined,
       logId: String(doc._id),
       retryCount: Number(doc.retryCount || 0),
@@ -1053,7 +1101,7 @@ export class WhatsAppService {
     const ctx = await this.prepareInvoiceContext(invoiceId, { pdfUrl: opts.pdfUrl });
     const settings = await this.getGlobalAutomationSettings();
 
-    const requireConsent = opts.requireOptIn ?? settings.requireCustomerConsent;
+    const requireConsent = settings.dualInvoiceTemplates || (opts.requireOptIn ?? settings.requireCustomerConsent);
     if (requireConsent && !ctx.consent) {
       return {
         success: false,
@@ -1078,7 +1126,7 @@ export class WhatsAppService {
       };
     }
 
-    if (!settings.utilityTemplateApproved) {
+    if (!settings.dualInvoiceTemplates && !settings.utilityTemplateApproved) {
       return {
         success: false,
         configured: this.isConfigured(),
@@ -1148,7 +1196,7 @@ export class WhatsAppService {
         .sort({ createdAt: -1 })
         .lean();
       if (activeDoc) {
-        const ctxFallback = opts._ctx || (await this.prepareInvoiceContext(invoiceId, opts));
+        const ctxFallback = opts._ctx || (await this.prepareInvoiceContext(invoiceId, dualInvoiceConfig().enabled ? { pdfUrl: opts.pdfUrl } : opts));
         return this.serializeInvoiceDeliveryResult(activeDoc, {
           manualShareText: ctxFallback.manualShareText,
           waMeUrl: ctxFallback.waMeUrl,
@@ -1160,10 +1208,13 @@ export class WhatsAppService {
 
     inFlightInvoiceDispatches.add(lockKey);
     try {
-      const ctx = opts._ctx || (await this.prepareInvoiceContext(invoiceId, opts));
+      const ctx = opts._ctx || (await this.prepareInvoiceContext(invoiceId, dualInvoiceConfig().enabled ? { pdfUrl: opts.pdfUrl } : opts));
       const settings = opts._settings || (await this.getGlobalAutomationSettings());
-      const dispatchKey = opts.dispatchKey || `invoice_primary:${invoiceId}`;
+      const dispatchKey = settings.dualInvoiceTemplates ? `invoice_auto:${invoiceId}` : opts.dispatchKey || `invoice_primary:${invoiceId}`;
 
+      if (settings.dualInvoiceTemplates && ctx.invoice.status === 'cancelled') {
+        return { success: false, configured: this.isConfigured(), status: 'failed', canRetrySafely: false, failureReason: 'Cancelled invoices cannot be sent.' };
+      }
       // Check existing job first — never double-send active, sent, delivered, read, or ambiguous jobs
       const existing: any = await WhatsAppMessage.findOne({
         $or: [
@@ -1194,7 +1245,7 @@ export class WhatsAppService {
         }
       }
 
-      if (settings.requireCustomerConsent && !ctx.consent && opts.autoTriggered) {
+      if (!ctx.consent && (settings.dualInvoiceTemplates || (settings.requireCustomerConsent && opts.autoTriggered))) {
         return {
           success: false,
           configured: this.isConfigured(),
@@ -1207,7 +1258,7 @@ export class WhatsAppService {
       }
 
       // Generate official sanitized PDF before external call
-      const pdfResult = await generateInvoicePdfBuffer(invoiceId);
+      const pdfResult = await generateInvoicePdfBuffer(invoiceId, { accountOutstandingPaise: ctx.creditBalance == null ? undefined : Math.round(ctx.creditBalance * 100) });
       const safeFilename = `${(ctx.invoice.invoiceNumber || invoiceId).replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
 
       let jobDoc: any;
@@ -1277,6 +1328,8 @@ export class WhatsAppService {
           paymentStatus: String(ctx.invoice.paymentStatus || ctx.invoice.status || 'FINALIZED').toUpperCase(),
           paidAmount: ctx.paidRupees.toFixed(2),
           balanceDue: ctx.creditRupees.toFixed(2),
+          accountOutstanding: ctx.creditBalance,
+          creditInvoice: isCreditInvoice(ctx.invoice),
           paymentMode: String(ctx.invoice.paymentDeferred && ctx.invoice.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : ctx.invoice.paymentMode || (ctx.invoice.billingMode === 'credit' ? 'Credit' : 'Not recorded')),
         },
         settings,
@@ -1382,6 +1435,11 @@ export class WhatsAppService {
       });
     }
 
+    if (settings.dualInvoiceTemplates && (ctx.invoice.status === 'cancelled' || formatWaPhone(existing.phoneNumber || '') !== formatWaPhone(ctx.phoneNumber || '') || !ctx.consent)) {
+      return this.serializeInvoiceDeliveryResult(existing, { manualShareText: ctx.manualShareText, waMeUrl: ctx.waMeUrl,
+        message: 'Customer recipient or consent changed; retry blocked. Share the invoice only with the verified customer.' });
+    }
+
     // Atomic state lock: claim transition failed -> dispatching
     const claimed: any = await WhatsAppMessage.findOneAndUpdate(
       {
@@ -1401,7 +1459,7 @@ export class WhatsAppService {
       });
     }
 
-    const pdfResult = await generateInvoicePdfBuffer(invoiceId);
+    const pdfResult = await generateInvoicePdfBuffer(invoiceId, { accountOutstandingPaise: ctx.creditBalance == null ? undefined : Math.round(ctx.creditBalance * 100) });
     const safeFilename = `${(ctx.invoice.invoiceNumber || invoiceId).replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
 
     const attempt = await this.dispatchInvoiceOverCloudApi({
@@ -1419,6 +1477,8 @@ export class WhatsAppService {
         paymentStatus: String(ctx.invoice.paymentStatus || ctx.invoice.status || 'FINALIZED').toUpperCase(),
         paidAmount: ctx.paidRupees.toFixed(2),
         balanceDue: ctx.creditRupees.toFixed(2),
+          accountOutstanding: ctx.creditBalance,
+          creditInvoice: isCreditInvoice(ctx.invoice),
         paymentMode: String(ctx.invoice.paymentDeferred && ctx.invoice.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : ctx.invoice.paymentMode || (ctx.invoice.billingMode === 'credit' ? 'Credit' : 'Not recorded')),
       },
       settings,
@@ -1683,7 +1743,10 @@ export class WhatsAppService {
     const checkedAt = new Date();
     const settings = await this.getGlobalAutomationSettings();
     const targetTemplateName = String(opts.templateName || settings.utilityTemplateName || KAKATIYA_INVOICE_TEMPLATE).trim();
-    const targetTemplateLang = String(settings.utilityTemplateLanguage || 'en').trim();
+    const dual = dualInvoiceConfig();
+    const targetTemplateLang = String(targetTemplateName === dual.creditName && dual.enabled ? dual.creditLang : settings.utilityTemplateLanguage || 'en').trim();
+    const expectedParams = teluguInvoiceKind(targetTemplateName, targetTemplateLang) ? 5 : INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS;
+    let dualCashApproved = false, dualCreditApproved = false;
 
     if (!cfg.configured) {
       const uncfgSnapshot = {
@@ -1792,7 +1855,7 @@ export class WhatsAppService {
       approved: false,
       hasDocumentHeader: false,
       bodyParamCount: 0,
-      expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+      expectedInvoiceBodyParams: expectedParams,
       invoicePayloadCompatible: false,
       compatibilityMessage: cfg.wabaId ? undefined : 'Cannot inspect Meta templates without WHATSAPP_WABA_ID.',
     };
@@ -1874,14 +1937,15 @@ export class WhatsAppService {
           const tplStatus = String(tpl.status || 'UNKNOWN').toUpperCase();
           const category = String(tpl.category || 'UTILITY').toUpperCase();
           const hasDocumentHeader = headerFormat === 'DOCUMENT';
-          const invoiceBodyMatches = isKakatiyaInvoiceTemplate(String(tpl.name))
+          const teKind = teluguInvoiceKind(String(tpl.name), String(tpl.language));
+          const invoiceBodyMatches = teKind ? matchesTeluguInvoiceTemplate(tpl, String(tpl.name), String(tpl.language)) : isKakatiyaInvoiceTemplate(String(tpl.name))
             ? matchesKakatiyaInvoiceBody(String(bodyComp?.text || ''))
             : bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS;
           const invoiceCompatible =
             tplStatus === 'APPROVED' &&
             category === 'UTILITY' &&
             hasDocumentHeader &&
-            bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS &&
+            bodyParamCount === (teKind ? 5 : INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS) &&
             invoiceBodyMatches;
 
           return {
@@ -1899,6 +1963,8 @@ export class WhatsAppService {
           };
         });
 
+        dualCashApproved = Boolean(dual.valid && rawTemplates.some((tpl: any) => matchesTeluguInvoiceTemplate(tpl, dual.cashName, dual.cashLang)));
+        dualCreditApproved = Boolean(dual.valid && rawTemplates.some((tpl: any) => matchesTeluguInvoiceTemplate(tpl, dual.creditName, dual.creditLang)));
         // Sync fetched Meta statuses into local WhatsAppTemplate collection safely
         const canWriteTpl =
           mongoose.connection.readyState === 1 ||
@@ -1940,9 +2006,9 @@ export class WhatsAppService {
             approved: false,
             hasDocumentHeader: false,
             bodyParamCount: 0,
-            expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+            expectedInvoiceBodyParams: expectedParams,
             invoicePayloadCompatible: false,
-            compatibilityMessage: `Template "${targetTemplateName}" was not found in Meta WABA ${maskIdentifier(cfg.wabaId)}. Create & get it APPROVED with HEADER=DOCUMENT and 7 body variables ({{1}}..{{7}}) in Meta WhatsApp Manager.`,
+            compatibilityMessage: `Template "${targetTemplateName}" was not found in Meta WABA ${maskIdentifier(cfg.wabaId)}. Create & get it APPROVED with HEADER=DOCUMENT and ${expectedParams} numbered body variables in Meta WhatsApp Manager.`,
           };
         } else {
           const issues: string[] = [];
@@ -1951,8 +2017,8 @@ export class WhatsAppService {
           if (!matched.hasDocumentHeader) issues.push(`Header is ${matched.headerFormat}; typing "Document (PDF)" as text does not attach a file. Edit the same Meta template, choose media type Document, upload a sample PDF and obtain approval`);
           if (matched.language !== targetTemplateLang) issues.push(`Template language is ${matched.language}, expected ${targetTemplateLang}`);
           if (!matched.invoiceBodyMatches) issues.push('Invoice body does not match the required template variable layout');
-          if (matched.bodyParamCount !== INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS) {
-            issues.push(`Template body defines ${matched.bodyParamCount} variables; invoice dispatch sends ${INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS}`);
+          if (matched.bodyParamCount !== expectedParams) {
+            issues.push(`Template body defines ${matched.bodyParamCount} variables; invoice dispatch sends ${expectedParams}`);
           }
           templateCheck = {
             status: matched.status,
@@ -1964,7 +2030,7 @@ export class WhatsAppService {
             headerFormat: matched.headerFormat,
             hasDocumentHeader: matched.hasDocumentHeader,
             bodyParamCount: matched.bodyParamCount,
-            expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+            expectedInvoiceBodyParams: expectedParams,
             invoiceBodyMatches: matched.invoiceBodyMatches,
             invoicePayloadCompatible: matched.invoicePayloadCompatible && matched.language === targetTemplateLang,
             rejectedReason: matched.rejectedReason,
@@ -1981,7 +2047,7 @@ export class WhatsAppService {
           approved: false,
           hasDocumentHeader: false,
           bodyParamCount: 0,
-          expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+          expectedInvoiceBodyParams: expectedParams,
           invoicePayloadCompatible: false,
           metaErrorCode: tplRes.metaErrorCode,
           compatibilityMessage: tplRes.message,
@@ -1998,6 +2064,12 @@ export class WhatsAppService {
 
     const verifiedInvoiceApproval = Boolean(tokenValid && phoneCheck.ok && wabaCheck.ok && templateCheck.approved && templateCheck.invoicePayloadCompatible);
     // A diagnostics query for a different template (e.g. sandbox hello_world) must not change invoice approval.
+    const dualInvoiceVerification = dual.enabled ? {
+      wabaId: cfg.wabaId, phoneNumberId: cfg.phoneNumberId, cashName: dual.cashName, cashLang: dual.cashLang,
+      creditName: dual.creditName, creditLang: dual.creditLang,
+      cashApproved: Boolean(tokenValid && phoneCheck.ok && wabaCheck.ok && dualCashApproved),
+      creditApproved: Boolean(tokenValid && phoneCheck.ok && wabaCheck.ok && dualCreditApproved),
+    } : undefined;
     const checkingConfiguredInvoice = targetTemplateName === settings.utilityTemplateName;
     const snapshot = {
       checkedAt: checkedAt.toISOString(),
@@ -2019,12 +2091,14 @@ export class WhatsAppService {
         template: templateCheck,
       },
       availableTemplates,
+      dualInvoiceVerification,
     };
 
     // Persist verified non-secret diagnostics status to `whatsapp_global` (never touching autoSendInvoiceOnBilling)
     await WhatsAppAlertSetting.findOneAndUpdate(
       { alertType: 'whatsapp_global' },
       {
+        $setOnInsert: { autoSendInvoiceOnBilling: process.env.WHATSAPP_AUTO_SEND_INVOICE_ON_BILLING === 'true' },
         $set: {
           alertType: 'whatsapp_global',
           metaTokenStatus: tokenValid ? 'verified' : 'auth_failed',
@@ -2047,6 +2121,7 @@ export class WhatsAppService {
             webhookSubscribed: webhookSubCheck.subscribed,
             templateStatus: templateCheck.status,
             invoicePayloadCompatible: templateCheck.invoicePayloadCompatible,
+            dualInvoiceVerification,
           },
           ...(opts.updatedBy ? { updatedBy: opts.updatedBy } : {}),
         },
@@ -2146,7 +2221,7 @@ export class WhatsAppService {
       );
     }
 
-    if (isKakatiyaInvoiceTemplate(cleanTemplateName) && !matched.invoicePayloadCompatible) {
+    if ((isKakatiyaInvoiceTemplate(cleanTemplateName) || teluguInvoiceKind(cleanTemplateName, matched.language)) && !matched.invoicePayloadCompatible) {
       throw Object.assign(new Error('Invoice test requires approved DOCUMENT header and matching invoice body.'), {
         statusCode: 409, code: 'INVOICE_TEMPLATE_INCOMPATIBLE',
       });
@@ -2182,7 +2257,10 @@ export class WhatsAppService {
     }
 
     if (matched.bodyParamCount > 0) {
-      const syntheticVars = isKakatiyaInvoiceTemplate(cleanTemplateName)
+      const teKind = teluguInvoiceKind(cleanTemplateName, matched.language);
+      const syntheticVars = teKind
+        ? buildTeluguInvoiceParams(teKind, { customerName: 'Sandbox Owner Test', invoiceNumber: 'SANDBOX-001', dateLabel: fmtIstShortDate(new Date()), netPayable: '100.00', paymentMode: 'Cash', accountOutstanding: 140 })
+        : isKakatiyaInvoiceTemplate(cleanTemplateName)
         ? ['Sandbox Owner Test', 'SANDBOX-001', fmtIstShortDate(new Date()), '100.00', '60.00', '40.00', 'Mixed']
         : ['Sandbox Owner Test', 'KAKATIYA AQUA NEEDS', 'SANDBOX TEST INVOICE', 'SANDBOX-001',
            fmtIstShortDate(new Date()), '100.00', 'TEST_ONLY'];

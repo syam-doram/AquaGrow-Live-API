@@ -12,6 +12,9 @@ import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
 import { computeReceiptDisplaySummary, type ReceiptDisplaySummary } from './billingPricingEngine.js';
 import { buildInvoicePrintContract } from './billingService.js';
+import mongoose from 'mongoose';
+import { ShopFarmer } from '../models/shopFarmer.js';
+import { isCreditInvoice, teluguPaymentMode } from './invoiceWhatsAppTemplates.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -200,7 +203,7 @@ function formatCompanyAddress(addr: any): string {
 
 export async function generateInvoicePdfBuffer(
   invoiceId: string,
-  options: { filenameHint?: string } = {}
+  options: { filenameHint?: string; accountOutstandingPaise?: number } = {}
 ): Promise<{
   buffer: Buffer;
   filename: string;
@@ -211,6 +214,15 @@ export async function generateInvoicePdfBuffer(
   // Always build via billing_staff redaction so customer/WhatsApp PDFs NEVER include purchase costs, landed costs, or profit.
   const contract: any = await buildInvoicePrintContract(invoiceId, 'billing_staff');
   const inv = contract.invoice || {};
+  const creditInvoice = isCreditInvoice(inv);
+  let outstandingPaise = options.accountOutstandingPaise;
+  // Direct downloads use current account balance; WhatsApp uses the same captured value as the body.
+  if (creditInvoice && outstandingPaise == null && contract.customer?.customerType === 'shop_farmer' &&
+      mongoose.Types.ObjectId.isValid(String(inv.farmerId || contract.customer?._id))) {
+    const farmer: any = await ShopFarmer.findById(inv.farmerId || contract.customer._id).select('totalCreditPaise totalCredit').lean();
+    const amount = farmer?.totalCreditPaise ?? (farmer?.totalCredit != null ? Math.round(Number(farmer.totalCredit) * 100) : undefined);
+    if (amount != null && Number.isFinite(Number(amount))) outstandingPaise = Number(amount);
+  }
   const invoiceNumber = String(inv.invoiceNumber || inv._id || invoiceId);
   const safeFileBase = invoiceNumber.replace(/[^a-zA-Z0-9._-]/g, '_');
   const filename = options.filenameHint || `${safeFileBase}.pdf`;
@@ -331,9 +343,8 @@ export async function generateInvoicePdfBuffer(
 
       const payModeLine = `Mode: ${String(inv.billingMode || 'cash').toUpperCase()} / ${inv.paymentDeferred && inv.paymentStatus === 'unpaid' ? 'Pending (Pay Later)' : inv.paymentMode || 'Cash'}`;
       const payStatLine = `Status: ${String(inv.paymentStatus || inv.status || 'finalized').toUpperCase()}`;
-      const paidPaise = inv.paidAmountPaise ?? Math.round(Number(inv.paidAmount || 0) * 100);
-      const duePaise = inv.creditAmountPaise ?? Math.round(Number(inv.creditAmount || 0) * 100);
-      const payAmtLine = `Paid: ${fmtInrPaise(paidPaise)}   |   Due: ${fmtInrPaise(duePaise)}`;
+      const payAmtLine = creditInvoice ? 'బిల్లు రకం: అప్పు బిల్లు (Credit)' : 'బిల్లు రకం: నగదు బిల్లు (Cash)';
+      const modeLabel = creditInvoice ? payModeLine : `చెల్లింపు విధానం: ${teluguPaymentMode(String(inv.paymentMode || 'Cash'))}`;
 
       const cardHeight = cultureLine ? 90 : 76;
       const boxStartY = y;
@@ -363,7 +374,7 @@ export async function generateInvoicePdfBuffer(
         color: '#64748b',
       });
       let py = boxStartY + 18;
-      py += drawMixedText(doc, payModeLine, rightX + 8, py, { width: halfW - 16, bold: true, fontSize: 9 }) + 2;
+      py += drawMixedText(doc, modeLabel, rightX + 8, py, { width: halfW - 16, bold: true, fontSize: 9 }) + 2;
       py += drawMixedText(doc, payStatLine, rightX + 8, py, { width: halfW - 16, fontSize: 8.2, color: '#334155' }) + 2;
       drawMixedText(doc, payAmtLine, rightX + 8, py, { width: halfW - 16, bold: true, fontSize: 8.8, color: '#065f46' });
 
@@ -573,9 +584,19 @@ export async function generateInvoicePdfBuffer(
       }
       doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
       ty += 5;
-      drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
+      drawTotalRow('This Bill Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
 
       y = Math.max(notesEndY, ty) + 10;
+      if (creditInvoice) {
+        if (y > pageBottom - 54) { doc.addPage(); y = pageLeft; }
+        doc.save();
+        doc.roundedRect(pageLeft, y, pageWidth, 44, 5).fillAndStroke('#fffbeb', '#f3d58a');
+        doc.restore();
+        drawMixedText(doc, 'ఖాతాలో మొత్తం చెల్లించాల్సిన బాకీ', pageLeft + 10, y + 6, { width: pageWidth - 165, bold: true, fontSize: 10, color: '#92400e' });
+        drawMixedText(doc, 'Total Account Outstanding (at PDF generation)', pageLeft + 10, y + 24, { width: pageWidth - 165, fontSize: 8, color: '#92400e' });
+        drawMixedText(doc, outstandingPaise != null && Number.isFinite(outstandingPaise) ? fmtInrPaise(Math.max(0, outstandingPaise)) : 'Unavailable', pageLeft + pageWidth - 155, y + 13, { width: 145, align: 'right', bold: true, fontSize: 12, color: '#92400e' });
+        y += 54;
+      }
 
       // ── Approved Usage Instructions (EN + Telugu safe) ──────────────────────
       const dosages: any[] = Array.isArray(contract.dosageSummary) ? contract.dosageSummary : [];

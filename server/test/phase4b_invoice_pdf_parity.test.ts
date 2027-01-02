@@ -954,7 +954,10 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedSubstrings: ['0% Incl. GST', '28.57%', '₹500.00', '₹1,000.00'],
     });
 
-    // 7. Credit (Appu) Sale (verifies Credit Selling Rate ₹1,280 vs Cash ₹1,180)
+    // 7. Credit (Appu) Sale (verifies Credit Selling Rate ₹1,280 vs Cash ₹1,180).
+    // Existing ₹10,000 account balance must remain separate from this bill's total.
+    store.farmers[0].totalCreditPaise = 1000000;
+    store.farmers[0].totalCredit = 10000;
     const saleCredit = await callApi(staffToken, 'POST', '/api/shop/sales', {
       billingMode: 'credit',
       customerType: 'shop_farmer',
@@ -974,7 +977,8 @@ test('Invoice Parity: Print / PDF, Download PDF & WhatsApp PDF match identically
       expectedTaxablePaise: 108475,
       expectedGstPaise: 19525,
       expectedGrandTotalPaise: 128000,
-      expectedSubstrings: ['CREDIT / Credit', 'Paid: ₹0.00', 'Due: ₹1,280.00', '18% Incl. GST', '14.67%', '₹1,280.00', '₹1,084.75', '₹195.25'],
+      expectedSubstrings: ['CREDIT / Credit', 'This Bill Total', 'Total Account Outstanding', '₹11,280.00', '18% Incl. GST', '14.67%', '₹1,280.00', '₹1,084.75', '₹195.25'],
+      forbiddenSubstrings: ['Paid:', 'Due: ₹1,280.00'],
     });
 
     // 8. Historical Invoice Immutability: Mutate product master prices & GST afterward -> historical invoice MUST NOT change
