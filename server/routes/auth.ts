@@ -1,13 +1,14 @@
 import express from 'express';
 import { checkIdentity, register, login, refreshToken, logout, loginWithOtp, resetPassword, firebaseLogin, firebaseRegister, sendOtpController, otpLogin, otpRegister } from '../controllers/authController.js';
 import { authLimiter, authenticate } from '../middleware/auth.js';
-import { completeErpOtp } from '../services/erpLoginSecurity.js';
+import { completeErpOtp, sendErpEmailOtp } from '../services/erpLoginSecurity.js';
 
 const router = express.Router();
 
 router.post('/check',               authLimiter, checkIdentity);
 router.post('/register',            authLimiter, register);
 router.post('/login',               authLimiter, login);
+router.post('/erp/send-email-otp',   authLimiter, sendErpEmailOtp);
 router.post('/erp/verify-otp',       authLimiter, completeErpOtp);
 router.get('/erp/session',           authenticate, (req, res) => res.json({ active: true }));
 router.post('/login-otp',           authLimiter, loginWithOtp);

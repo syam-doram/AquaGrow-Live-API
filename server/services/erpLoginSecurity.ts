@@ -6,6 +6,8 @@ import { AdminUser as Staff } from '../models/adminUser.js';
 import { isAdminRole, resolveRolePermissions } from '../middleware/auth.js';
 import { ROLES } from '../constants/roles.js';
 import { signAccess } from '../utils/auth.js';
+import { canonicalEmail, maskEmail, emailOtpEnabled, makeEmailOtp, emailOtpDigest, matchEmailOtp,
+  deliverEmailOtp, EMAIL_OTP_RESEND_MS, EMAIL_OTP_MAX_SENDS } from './erpEmailOtp.js';
 
 export const ERP_IDLE_MS = 2 * 60 * 60 * 1000;
 export const ERP_ABSOLUTE_MS = 12 * 60 * 60 * 1000;
@@ -20,13 +22,14 @@ export const isStaffPortalRole = (role: string) => staffRoles.has(role);
 const schema = (fields: any, collection: string) => new mongoose.Schema(fields, { collection, versionKey: false });
 const ChallengeSchema = schema({
   _id: String, userId: String, portal: String, phone: String, credential: String,
+  email: String, emailDigest: String, emailSentAt: Date, emailSendCount: { type: Number, default: 0 },
   issuedAt: Date, expiresAt: Date, consumedAt: Date, attempts: { type: Number, default: 0 },
 }, 'erpLoginChallenges');
 ChallengeSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 const ProofSchema = schema({ _id: String, expiresAt: Date }, 'erpLoginProofs');
 ProofSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 const SessionSchema = schema({
-  _id: String, userId: String, portal: String, credential: String,
+  _id: String, userId: String, portal: String, credential: String, email: String,
   idleExpiresAt: Date, expiresAt: Date, revokedAt: Date,
 }, 'erpLoginSessions');
 SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
@@ -51,29 +54,83 @@ const validPortalAccount = (account: any, portal: Portal) => Boolean(account && 
 export async function beginErpOtp(account: any, portal: Portal, res: any) {
   if (!validPortalAccount(account, portal)) return res.status(403).json({ error: 'Account cannot sign in to this portal.' });
   const phone = canonicalIndianPhone(account.phoneNumber);
-  if (!phone) return res.status(409).json({ error: 'Registered Indian mobile number required. Contact the owner.' });
+  const email = emailOtpEnabled() ? canonicalEmail(account.email) : null;
+  if (!phone && !email) return res.status(409).json({ error: 'A registered mobile number or email verification method is required. Contact the owner.' });
   const now = new Date();
   const id = randomUUID();
-  await ErpLoginChallenge.create({ _id: id, userId: String(account._id), portal, phone,
+  await ErpLoginChallenge.create({ _id: id, userId: String(account._id), portal, phone, ...(email ? { email } : {}),
     credential: accountCredential(account), issuedAt: now, expiresAt: new Date(now.getTime() + ERP_CHALLENGE_MS) });
-  return res.set('Cache-Control', 'no-store').json({ otp_required: true, challenge_id: id, phone_number: phone,
+  return res.set('Cache-Control', 'no-store').json({ otp_required: true, challenge_id: id, phone_number: phone, ...(email ? { email_masked: maskEmail(email) } : {}),
     challenge_expires_at: new Date(now.getTime() + ERP_CHALLENGE_MS).toISOString() });
 }
 
 /** Require a real, newly authenticated phone proof, not a refreshed/cached ID token. */
 export function validFirebaseProof(proof: Partial<DecodedIdToken>, challenge: any, now: Date): boolean {
   const authTime = Number(proof.auth_time);
-  return Boolean(proof.uid && proof.firebase?.sign_in_provider === 'phone' &&
+  return Boolean(challenge.phone && proof.uid && proof.firebase?.sign_in_provider === 'phone' &&
     canonicalIndianPhone(proof.phone_number) === challenge.phone &&
     Number.isInteger(authTime) && authTime >= Math.ceil(new Date(challenge.issuedAt).getTime() / 1000) &&
     authTime <= Math.floor(now.getTime() / 1000) + 5 && now.getTime() - authTime * 1000 <= ERP_CHALLENGE_MS);
 }
 
+const challengeIdIsValid = (id: unknown): id is string =>
+  typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
+const readAccount = (portal: Portal, id: string) => portal === 'admin' ? Admin.findById(id) : Staff.findById(id);
+
+/** Only a password-authenticated challenge can request email; destination is never
+ * accepted from the browser. Rate limits apply to the account across challenges. */
+export const sendErpEmailOtp = async (req: any, res: any) => {
+  if (!erpSecurityEnabled() || !emailOtpEnabled()) return res.status(404).json({ error: 'Email verification is not enabled.' });
+  const id = req.body?.challenge_id;
+  if (!challengeIdIsValid(id)) return res.status(400).json({ error: 'Invalid OTP request.' });
+  if (mongoose.connection.readyState !== 1) return res.status(503).json({ error: 'Database unavailable.' });
+  try {
+    const now = new Date();
+    const query = { _id: id, expiresAt: { $gt: now }, consumedAt: { $exists: false }, attempts: { $lt: 5 } };
+    const challenge: any = await ErpLoginChallenge.findOne(query).lean();
+    if (!challenge || !challenge.email) return res.status(401).json({ error: 'Email verification unavailable for this login. Sign in again.' });
+    const portal = challenge.portal as Portal;
+    if (portal !== 'admin' && portal !== 'staff') return res.status(401).json({ error: 'Invalid login challenge.' });
+    const account: any = await readAccount(portal, challenge.userId);
+    if (!validPortalAccount(account, portal) || accountCredential(account) !== challenge.credential ||
+      canonicalEmail(account.email) !== challenge.email)
+      return res.status(401).json({ error: 'Account details changed. Sign in again.' });
+
+    // Unique proof key limits email sends across password challenges and replicas.
+    const bucket = Math.floor(now.getTime() / EMAIL_OTP_RESEND_MS);
+    try {
+      await ErpLoginProof.create({ _id: digest(JSON.stringify(['email-send', portal, challenge.userId, bucket])),
+        expiresAt: new Date(now.getTime() + ERP_CHALLENGE_MS * 2) });
+    } catch (e: any) {
+      if (e?.code === 11000) return res.status(429).json({ error: 'Please wait one minute before requesting another email code.' });
+      throw e;
+    }
+    const code = makeEmailOtp();
+    const codeDigest = emailOtpDigest(id, code);
+    const reserved = await ErpLoginChallenge.updateOne({ ...query,
+      $and: [
+        { $or: [{ emailSendCount: { $exists: false } }, { emailSendCount: { $lt: EMAIL_OTP_MAX_SENDS } }] },
+        { $or: [{ emailSentAt: { $exists: false } }, { emailSentAt: { $lte: new Date(now.getTime() - EMAIL_OTP_RESEND_MS) } }] },
+      ],
+    }, { $set: { emailDigest: codeDigest, emailSentAt: now }, $inc: { emailSendCount: 1 } });
+    if (reserved.modifiedCount !== 1) return res.status(429).json({ error: 'Email code request limit reached. Wait or sign in again.' });
+    try { await deliverEmailOtp(challenge.email, code, portal); }
+    catch {
+      await ErpLoginChallenge.updateOne({ _id: id, emailDigest: codeDigest }, { $unset: { emailDigest: 1 } });
+      return res.status(503).json({ error: 'Email could not be sent. Try SMS or retry email in one minute.' });
+    }
+    return res.set('Cache-Control', 'no-store').json({ sent: true, retry_after_seconds: 60 });
+  } catch {
+    return res.status(503).json({ error: 'Email verification temporarily unavailable.' });
+  }
+};
+
 export const completeErpOtp = async (req: any, res: any) => {
   if (!erpSecurityEnabled()) return res.status(404).json({ error: 'ERP OTP is not enabled.' });
-  const { challenge_id, firebase_token } = req.body || {};
-  if (typeof challenge_id !== 'string' || typeof firebase_token !== 'string' ||
-    !/^[a-f0-9-]{36}$/.test(challenge_id) || firebase_token.length > 12_000) {
+  const { challenge_id, firebase_token, email_code, method = 'sms' } = req.body || {};
+  if (!challengeIdIsValid(challenge_id) || (method !== 'sms' && method !== 'email') ||
+      (method === 'sms' && (typeof firebase_token !== 'string' || firebase_token.length > 12_000 || email_code !== undefined)) ||
+      (method === 'email' && (!emailOtpEnabled() || typeof email_code !== 'string' || !/^\d{6}$/.test(email_code) || firebase_token !== undefined))) {
     return res.status(400).json({ error: 'Invalid OTP verification request.' });
   }
   if (mongoose.connection.readyState !== 1) return res.status(503).json({ error: 'Database unavailable.' });
@@ -84,31 +141,41 @@ export const completeErpOtp = async (req: any, res: any) => {
       _id: challenge_id, expiresAt: { $gt: now }, consumedAt: { $exists: false }, attempts: { $lt: 5 },
     }, { $inc: { attempts: 1 } }, { new: true }).lean();
     if (!challenge) return res.status(401).json({ error: 'OTP challenge expired or used. Sign in again.' });
-    let proof: DecodedIdToken;
-    try { proof = await getAuth().verifyIdToken(firebase_token, true); }
-    catch { return res.status(401).json({ error: 'Firebase phone verification failed. Sign in again.' }); }
-    if (!validFirebaseProof(proof, challenge, new Date())) return res.status(401).json({ error: 'OTP does not match this login or is not fresh.' });
+    let proof: DecodedIdToken | undefined;
+    if (method === 'sms') {
+      try { proof = await getAuth().verifyIdToken(firebase_token, true); }
+      catch { return res.status(401).json({ error: 'Firebase phone verification failed. Sign in again.' }); }
+      if (!validFirebaseProof(proof, challenge, new Date())) return res.status(401).json({ error: 'OTP does not match this login or is not fresh.' });
+    } else if (!challenge.email || !matchEmailOtp(challenge_id, email_code, challenge.emailDigest)) {
+      return res.status(401).json({ error: 'Incorrect or expired email OTP.' });
+    }
     const portal = challenge.portal as Portal;
     if (portal !== 'admin' && portal !== 'staff') return res.status(401).json({ error: 'Invalid login challenge.' });
-    const account: any = portal === 'admin' ? await Admin.findById(challenge.userId) : await Staff.findById(challenge.userId);
-    if (!validPortalAccount(account, portal) || accountCredential(account) !== challenge.credential)
+    const account: any = await readAccount(portal, challenge.userId);
+    if (!validPortalAccount(account, portal) || accountCredential(account) !== challenge.credential ||
+        (method === 'email' && canonicalEmail(account.email) !== challenge.email))
       return res.status(401).json({ error: 'Account details changed. Sign in again.' });
-    // _id is unique even when production auto-index creation is disabled.
-    const proofId = digest(JSON.stringify([proof.uid, proof.auth_time]));
-    try {
-      await ErpLoginProof.create({ _id: proofId, expiresAt: new Date(Date.now() + ERP_CHALLENGE_MS * 2) });
-    } catch (e: any) {
-      if (e?.code === 11000) return res.status(401).json({ error: 'OTP already used. Sign in again.' });
-      throw e;
+    if (proof) {
+      // _id is unique even when production auto-index creation is disabled.
+      const proofId = digest(JSON.stringify([proof.uid, proof.auth_time]));
+      try {
+        await ErpLoginProof.create({ _id: proofId, expiresAt: new Date(Date.now() + ERP_CHALLENGE_MS * 2) });
+      } catch (e: any) {
+        if (e?.code === 11000) return res.status(401).json({ error: 'OTP already used. Sign in again.' });
+        throw e;
+      }
     }
+    // One atomic consume for both methods, and ensure a resent email cannot verify
+    // using a stale code. This also prevents races between SMS and email submissions.
     const used = await ErpLoginChallenge.updateOne({ _id: challenge_id, consumedAt: { $exists: false },
-      expiresAt: { $gt: new Date() } }, { $set: { consumedAt: new Date() } });
+      expiresAt: { $gt: new Date() }, ...(method === 'email' ? { emailDigest: challenge.emailDigest } : {}) },
+      { $set: { consumedAt: new Date() }, $unset: { emailDigest: 1 } });
     if (used.modifiedCount !== 1) return res.status(401).json({ error: 'OTP challenge expired or used.' });
     const sid = randomUUID(), issued = Date.now();
     const idleExpiresAt = new Date(issued + ERP_IDLE_MS);
     const expiresAt = new Date(issued + ERP_ABSOLUTE_MS);
     const id = String(account._id);
-    await ErpLoginSession.create({ _id: sid, userId: id, portal, credential: accountCredential(account), idleExpiresAt, expiresAt });
+    await ErpLoginSession.create({ _id: sid, userId: id, portal, credential: accountCredential(account), ...(method === 'email' ? { email: challenge.email } : {}), idleExpiresAt, expiresAt });
     const access = signAccess({ id, role: account.role, col: portal, sid,
       ...(portal === 'staff' ? { tenantId: account.tenantId } : { subscriptionStatus: 'n/a' }) }, '12h');
     if (portal === 'admin') await Admin.updateOne({ _id: id }, { $set: { lastLogin: new Date() } });
@@ -136,7 +203,7 @@ export async function enforceErpSession(payload: any, account: any, req: any, re
   const now = new Date();
   const query = sessionQuery(payload, accountCredential(account), now);
   const session: any = await ErpLoginSession.findOne(query).lean();
-  if (!session) return false;
+  if (!session || (session.email && session.email !== canonicalEmail(account.email))) return false;
   let idle = new Date(session.idleExpiresAt);
   if (shouldTouchErpSession(req)) {
     const nextIdle = new Date(Math.min(now.getTime() + ERP_IDLE_MS, new Date(session.expiresAt).getTime()));

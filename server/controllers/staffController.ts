@@ -4,6 +4,7 @@ import { ROLES } from '../constants/roles.js';
 import { resolveRolePermissions } from '../middleware/auth.js';
 import { signAccess, signRefresh, saveRefreshToken } from '../utils/auth.js';
 import { beginErpOtp, canonicalIndianPhone, erpSecurityEnabled } from '../services/erpLoginSecurity.js';
+import { canonicalEmail } from '../services/erpEmailOtp.js';
 
 // Helper to hash passwords
 const hashPassword = async (plain: string) => {
@@ -156,8 +157,11 @@ export const updateStaff = async (req: any, res: any) => {
       updates.name = String(name).trim();
     }
     if (email !== undefined) {
-      const normalized = String(email).toLowerCase().trim();
-      if (!normalized) return res.status(400).json({ error: 'email cannot be empty' });
+      const normalized = canonicalEmail(email);
+      if (!normalized) return res.status(400).json({ error: 'A valid registered email is required.' });
+      // An email becomes an authentication destination, like the OTP mobile.
+      if (normalized !== canonicalEmail(before.email) && !TOP_AUTHORITY_CALLERS.has(req.user?.role))
+        return res.status(403).json({ error: 'Only owner or super admin can change the registered OTP email.' });
       updates.email = normalized;
     }
     if (phoneNumber !== undefined) {
